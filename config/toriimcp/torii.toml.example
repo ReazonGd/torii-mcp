@@ -1,0 +1,101 @@
+[torii]
+name = "torii-mcp"
+instructions = "Aggregated MCP proxy. Tool and prompt names use the <upstream>__<name> format."
+
+[server]
+shutdown_timeout_secs = 5
+exit_on_stdio_close = false
+
+[server.stdio]
+enabled = true
+
+[server.http]
+enabled = true
+bind = "127.0.0.1:8081"
+path = "/mcp"
+allowed_hosts = ["localhost", "127.0.0.1"]
+allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+json_response = false
+legacy_session_mode = false
+sse_keep_alive_secs = 30
+
+[server.unix]
+enabled = true
+path = "/tmp/torii-mcp.sock"
+mode = "jsonrpc"
+
+[server.tcp]
+enabled = true
+bind = "127.0.0.1:8765"
+
+[server.auth]
+mode = "none"
+
+[server.auth.bearer]
+token = "${env:TORII_TOKEN}"
+
+[server.auth.oauth]
+issuer = "https://idp.example.com"
+audience = ["torii-mcp"]
+required_scopes = ["mcp:use"]
+resource = "http://127.0.0.1:8080/mcp"
+jwks_uri = "https://idp.example.com/.well-known/jwks.json"
+clock_skew_secs = 30
+
+[upstreams.filesystem]
+enabled = true
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { NODE_NO_WARNINGS = "1" }
+inherit_env = false
+cwd = "."
+tool_prefix = "filesystem"
+expose = ["tools", "resources", "prompts"]
+restart = "on-failure"
+startup = "lazy"
+startup_timeout_secs = 30
+request_timeout_secs = 60
+max_concurrent_requests = 16
+tool_name_too_long = "error"
+on_collision = "error"
+
+[upstreams.docs]
+enabled = true
+transport = "http"
+url = "https://mcp.example.com/mcp"
+headers = { "X-Client" = "torii" }
+auth = "oauth"
+allow_stateless = true
+tool_prefix = "docs"
+expose = ["tools", "resources", "prompts"]
+startup = "eager"
+
+[upstreams.docs.oauth]
+scopes = ["mcp:read"]
+redirect_uri = "http://127.0.0.1:8080/oauth/callback"
+application_type = "native"
+
+[upstreams.local]
+enabled = true
+transport = "unix"
+path = "/run/user/1000/mcp.sock"
+mode = "jsonrpc"
+tool_prefix = "local"
+
+[upstreams.remote_tcp]
+enabled = true
+transport = "tcp"
+address = "10.0.0.5:7000"
+tool_prefix = "remote_tcp"
+
+[upstreams.internal]
+enabled = false
+transport = "in-memory"
+tool_prefix = "internal"
+
+[proxy]
+isolation = "session"
+list_refresh_debounce_ms = 250
+session_idle_timeout_secs = 0
+strict_catalog = false

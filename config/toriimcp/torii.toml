@@ -1,0 +1,50 @@
+[torii]
+name = "torii-mcp"
+instructions = "Aggregated MCP proxy. Tool and prompt names use the <upstream>__<name> format."
+
+[server]
+shutdown_timeout_secs = 5
+exit_on_stdio_close = false
+
+[server.stdio]
+enabled = true
+
+[server.http]
+enabled = true
+bind = "127.0.0.1:8081"
+path = "/mcp"
+allowed_hosts = ["localhost", "127.0.0.1"]
+allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+json_response = false
+legacy_session_mode = false
+sse_keep_alive_secs = 30
+
+[server.unix]
+enabled = true
+path = "/tmp/torii-mcp.sock"
+mode = "jsonrpc"
+
+[server.tcp]
+enabled = true
+bind = "127.0.0.1:8765"
+
+[server.auth]
+mode = "none"
+
+[proxy]
+isolation = "session"
+list_refresh_debounce_ms = 250
+session_idle_timeout_secs = 0
+strict_catalog = false
+
+
+[upstreams.nelson]
+enabled = true
+transport = "http"
+url = "http://localhost:8766/mcp"
+#headers = { "X-Client" = "torii" }
+#auth = "oauth"
+allow_stateless = true
+tool_prefix = "nelson"
+#expose = ["tools", "resources", "prompts"]
+#startup = "eager"

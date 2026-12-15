@@ -1,0 +1,61 @@
+[package]
+name = "torii-mcp"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "toriilib"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.7.1", features = ["cors", "trace"] }
+
+rmcp = { version = "3.13.0", features = [
+  "server",
+  "client",
+  "macros",
+  "auth",
+  "elicitation",
+  "transport-io",
+  "transport-async-rw",
+  "transport-child-process",
+  "transport-streamable-http-server",
+  "transport-streamable-http-client-reqwest",
+  "transport-streamable-http-client-unix-socket",
+] }
+
+schemars = "1.2.3"
+sha2 = "0.11.3"
+base64 = "0.23.1"
+uuid = { version = "1", features = ["v4"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2.3"
+url = "2"
+
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls",
+  "json",
+  "stream",
+] }
+async-trait = "0.1"
+http = "1"
+futures = "0.3"
+regex = "1"
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15.7"
+anyhow = "1.0.105"
+rust-embed = "8.14.0"
+mime_guess = "2.0.5"
+tokio-util = "0.7.20"
+
+[dev-dependencies]
+tempfile = "3"
+tokio-test = "0.4"
