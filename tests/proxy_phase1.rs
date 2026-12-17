@@ -453,3 +453,365 @@ async fn sessions_are_isolated() {
     .await
     .expect("timeout");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_upstream_reconnects_after_child_exit() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let script = r#"
+import sys, json
+for line in sys.stdin:
+    line=line.strip()
+    if not line:
+        continue
+    msg=json.loads(line)
+    method=msg.get("method")
+    msg_id=msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"dummy-stdio","version":"0.0.1"}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object","properties":{"name":{"type":"string"}}}},{"name":"exit","description":"Exit","inputSchema":{"type":"object"}}]}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        tool = params.get("name")
+        if tool == "exit":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"content":[{"type":"text","text":"bye"}]}}) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        name=(params.get("arguments") or {}).get("name","world")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"content":[{"type":"text","text":f"pong:{name}"}]}}) + "\n")
+        sys.stdout.flush()
+    elif msg_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"error":{"code":-32601,"message":"not found"}}) + "\n")
+        sys.stdout.flush()
+"#;
+        let dir = std::env::temp_dir().join(format!("torii-test-reconnect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script_path = dir.join("dummy_stdio_reconnect.py");
+        std::fs::write(&script_path, script).expect("write script");
+
+        let mut upstreams = BTreeMap::new();
+        upstreams.insert(
+            "child".to_string(),
+            UpstreamConfig {
+                transport: UpstreamTransport::Stdio,
+                command: Some("python3".to_string()),
+                args: vec!["-u".to_string(), script_path.display().to_string()],
+                restart: toriilib::config::RestartPolicy::OnFailure,
+                ..UpstreamConfig::default()
+            },
+        );
+        let config = Arc::new(Config {
+            torii: IdentityConfig::default(),
+            server: ServerConfig::default(),
+            upstreams,
+            proxy: ProxyConfig::default(),
+        });
+        let session = Session::new(config.clone(), CancellationToken::new());
+        let handler = ToriiHandler::new(
+            session,
+            config.torii.name.clone(),
+            config.torii.instructions.clone(),
+        );
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let server_transport = AsyncRwTransport::new_server(server_read, server_write);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let client_transport = AsyncRwTransport::new_client(client_read, client_write);
+        let server_fut = tokio::spawn(async move { handler.serve(server_transport).await });
+        let client = ().serve(client_transport).await.expect("serve client");
+        let server = server_fut
+            .await
+            .expect("server join")
+            .expect("serve server");
+
+        let mut request = rmcp::model::CallToolRequestParams::new("child__ping".to_string());
+        request.arguments = serde_json::json!({"name":"one"}).as_object().cloned();
+        let result = client.call_tool(request).await.expect("first call");
+        let text = result.content[0].as_text().map(|t| t.text.as_str()).expect("text");
+        assert_eq!(text, "pong:one");
+
+        let mut exit_request = rmcp::model::CallToolRequestParams::new("child__exit".to_string());
+        exit_request.arguments = Some(serde_json::Map::new());
+        let _ = client.call_tool(exit_request).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+        let mut request2 = rmcp::model::CallToolRequestParams::new("child__ping".to_string());
+        request2.arguments = serde_json::json!({"name":"two"}).as_object().cloned();
+        let result2 = client.call_tool(request2).await.expect("call after reconnect");
+        let text2 = result2
+            .content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .expect("text2");
+        assert_eq!(text2, "pong:two");
+
+        let tools = client.list_all_tools().await.expect("list tools after reconnect");
+        assert!(tools.iter().any(|tool| tool.name.as_ref() == "child__ping"));
+
+        client.cancel().await.expect("cancel client");
+        server.cancel().await.expect("cancel server");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_upstream_does_not_reconnect_when_restart_never() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let script = r#"
+import sys, json
+for line in sys.stdin:
+    line=line.strip()
+    if not line:
+        continue
+    msg=json.loads(line)
+    method=msg.get("method")
+    msg_id=msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"dummy-stdio","version":"0.0.1"}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object"}},{"name":"exit","description":"Exit","inputSchema":{"type":"object"}}]}}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        tool = params.get("name")
+        if tool == "exit":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"content":[{"type":"text","text":"bye"}]}}) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"result":{"content":[{"type":"text","text":"pong"}]}}) + "\n")
+        sys.stdout.flush()
+    elif msg_id is not None:
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg_id,"error":{"code":-32601,"message":"not found"}}) + "\n")
+        sys.stdout.flush()
+"#;
+        let dir = std::env::temp_dir().join(format!("torii-test-never-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script_path = dir.join("dummy_stdio_never.py");
+        std::fs::write(&script_path, script).expect("write script");
+
+        let mut upstreams = BTreeMap::new();
+        upstreams.insert(
+            "child".to_string(),
+            UpstreamConfig {
+                transport: UpstreamTransport::Stdio,
+                command: Some("python3".to_string()),
+                args: vec!["-u".to_string(), script_path.display().to_string()],
+                restart: toriilib::config::RestartPolicy::Never,
+                ..UpstreamConfig::default()
+            },
+        );
+        let config = Arc::new(Config {
+            torii: IdentityConfig::default(),
+            server: ServerConfig::default(),
+            upstreams,
+            proxy: ProxyConfig::default(),
+        });
+        let session = Session::new(config.clone(), CancellationToken::new());
+        let handler = ToriiHandler::new(
+            session,
+            config.torii.name.clone(),
+            config.torii.instructions.clone(),
+        );
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let server_transport = AsyncRwTransport::new_server(server_read, server_write);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let client_transport = AsyncRwTransport::new_client(client_read, client_write);
+        let server_fut = tokio::spawn(async move { handler.serve(server_transport).await });
+        let client = ().serve(client_transport).await.expect("serve client");
+        let server = server_fut.await.expect("server join").expect("serve server");
+
+        let result = client
+            .call_tool(rmcp::model::CallToolRequestParams::new("child__ping".to_string()))
+            .await
+            .expect("first call");
+        let text = result.content[0].as_text().map(|t| t.text.as_str()).expect("text");
+        assert_eq!(text, "pong");
+
+        let mut exit_request = rmcp::model::CallToolRequestParams::new("child__exit".to_string());
+        exit_request.arguments = Some(serde_json::Map::new());
+        let _ = client.call_tool(exit_request).await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+        let err = client
+            .call_tool(rmcp::model::CallToolRequestParams::new("child__ping".to_string()))
+            .await
+            .expect_err("call should fail when restart is never");
+        let msg = err.to_string();
+        assert!(msg.contains("restart policy is never") || msg.contains("closed"), "unexpected error: {msg}");
+
+        client.cancel().await.expect("cancel client");
+        server.cancel().await.expect("cancel server");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .expect("timeout");
+}
+
+#[derive(Clone)]
+struct RootsAwareUpstream;
+
+impl ServerHandler for RootsAwareUpstream {
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new("roots-upstream", "0.0.1"))
+            .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        let tool = rmcp::model::Tool::new(
+            "who_roots".to_string(),
+            "Return downstream roots".to_string(),
+            Arc::new(serde_json::Map::new()),
+        );
+        Ok(ListToolsResult::with_all_items(vec![tool]))
+    }
+
+    async fn call_tool(
+        &self,
+        _request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        #[allow(deprecated)]
+        let roots = context
+            .peer
+            .list_roots()
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        #[allow(deprecated)]
+        let names: Vec<String> = roots.roots.into_iter().map(|r| r.uri).collect();
+        Ok(rmcp::model::CallToolResponse::Complete(
+            CallToolResult::success(vec![ContentBlock::text(names.join(","))]),
+        ))
+    }
+}
+
+async fn spawn_roots_upstream() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (read, write) = tokio::io::split(stream);
+                let transport = AsyncRwTransport::new_server(read, write);
+                if let Ok(running) = RootsAwareUpstream.serve(transport).await {
+                    let _ = running.waiting().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[allow(deprecated)]
+#[derive(Clone)]
+struct RootsClient {
+    roots: Vec<rmcp::model::Root>,
+}
+
+#[allow(deprecated)]
+impl rmcp::handler::client::ClientHandler for RootsClient {
+    fn get_info(&self) -> rmcp::model::InitializeRequestParams {
+        let mut info = rmcp::model::InitializeRequestParams::default();
+        info.protocol_version = rmcp::model::ProtocolVersion::V_2025_11_25;
+        info.capabilities = rmcp::model::ClientCapabilities::builder()
+            .enable_roots()
+            .build();
+        info
+    }
+
+    async fn list_roots(
+        &self,
+        _context: rmcp::service::RequestContext<rmcp::RoleClient>,
+    ) -> Result<rmcp::model::ListRootsResult, rmcp::ErrorData> {
+        Ok(rmcp::model::ListRootsResult::new(self.roots.clone()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_isolate_downstream_roots() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let addr = spawn_roots_upstream().await;
+        let mut upstreams = BTreeMap::new();
+        upstreams.insert(
+            "alpha".to_string(),
+            UpstreamConfig {
+                transport: UpstreamTransport::Tcp,
+                address: Some(addr),
+                ..UpstreamConfig::default()
+            },
+        );
+        let config = Arc::new(Config {
+            torii: IdentityConfig::default(),
+            server: ServerConfig::default(),
+            upstreams,
+            proxy: ProxyConfig::default(),
+        });
+
+        async fn run_with_roots(config: Arc<Config>, root_uri: &str) -> String {
+            let session = Session::new(config.clone(), CancellationToken::new());
+            let handler = ToriiHandler::new(
+                session,
+                config.torii.name.clone(),
+                config.torii.instructions.clone(),
+            );
+            let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_stream);
+            let server_transport = AsyncRwTransport::new_server(server_read, server_write);
+            let (client_read, client_write) = tokio::io::split(client_stream);
+            let client_transport = AsyncRwTransport::new_client(client_read, client_write);
+            let server_fut = tokio::spawn(async move { handler.serve(server_transport).await });
+            #[allow(deprecated)]
+            let client_handler = RootsClient {
+                roots: vec![rmcp::model::Root::new(root_uri.to_string())],
+            };
+            let client = client_handler
+                .serve(client_transport)
+                .await
+                .expect("serve client");
+            let server = server_fut
+                .await
+                .expect("server join")
+                .expect("serve server");
+
+            let result = client
+                .call_tool(rmcp::model::CallToolRequestParams::new(
+                    "alpha__who_roots".to_string(),
+                ))
+                .await
+                .expect("call");
+            let text = result.content[0]
+                .as_text()
+                .map(|t| t.text.clone())
+                .expect("text");
+
+            client.cancel().await.expect("cancel client");
+            server.cancel().await.expect("cancel server");
+            text
+        }
+
+        let a = run_with_roots(config.clone(), "file:///workspace/a").await;
+        let b = run_with_roots(config.clone(), "file:///workspace/b").await;
+        assert_eq!(a, "file:///workspace/a");
+        assert_eq!(b, "file:///workspace/b");
+    })
+    .await
+    .expect("timeout");
+}

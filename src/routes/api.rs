@@ -38,6 +38,7 @@ pub struct StatusResponse {
     name: String,
     version: String,
     upstreams: usize,
+    active_sessions: usize,
     auth_mode: String,
     transports: TransportStatus,
 }
@@ -62,6 +63,7 @@ pub async fn status(State(state): State<ApiState>) -> Json<StatusResponse> {
         name: state.config.torii.name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         upstreams: state.config.upstreams.len(),
+        active_sessions: state.sessions.active_sessions().len(),
         auth_mode: auth_mode.to_string(),
         transports: TransportStatus {
             stdio: state.config.server.stdio.enabled,

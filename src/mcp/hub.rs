@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,14 +13,18 @@ use axum::{
 };
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
 use crate::auth::inbound::JwtValidator;
 use crate::auth::outbound::AuthRegistry;
-use crate::config::{Config, InboundAuthMode, UnixMode};
+#[cfg(unix)]
+use crate::config::UnixMode;
+use crate::config::{Config, InboundAuthMode};
 use crate::routes::api::{
     ApiState, authorize, config_summary, events, list_upstreams, logout, reconnect, status,
 };
@@ -90,6 +95,7 @@ impl Hub {
             });
         }
 
+        #[cfg(unix)]
         if self.config.server.unix.enabled {
             let hub = self.clone();
             join_set.spawn(async move {
@@ -272,6 +278,7 @@ impl Hub {
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn run_unix(self: Arc<Self>) -> anyhow::Result<()> {
         let path = self.config.server.unix.path.clone();
         match self.config.server.unix.mode {
@@ -280,6 +287,7 @@ impl Hub {
         }
     }
 
+    #[cfg(unix)]
     async fn run_unix_jsonrpc(self: Arc<Self>, path: PathBuf) -> anyhow::Result<()> {
         prepare_unix_socket(&path)?;
         let listener = UnixListener::bind(&path)?;
@@ -311,6 +319,7 @@ impl Hub {
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn run_unix_http(self: Arc<Self>, path: PathBuf) -> anyhow::Result<()> {
         prepare_unix_socket(&path)?;
         let listener = UnixListener::bind(&path)?;
@@ -365,6 +374,7 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn prepare_unix_socket(path: &PathBuf) -> std::io::Result<()> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -377,6 +387,7 @@ fn prepare_unix_socket(path: &PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn cleanup_unix_socket(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
 }

@@ -1,54 +1,79 @@
 # Torii MCP
 
-Torii MCP is a Rust MCP proxy that aggregates multiple upstream MCP servers into a single MCP endpoint.
+Torii MCP is a MCP proxy that aggregates multiple upstream MCP servers into a single MCP endpoint.
+
+# why
+
+- for example when your AI is only support Oauth, but the mcp is only support stdio.
+- merging your tool so dont need to enter multiple mcp configuration when using multiple agents.
 
 ## Features
 
-- Config loading from `./config/toriimcp/` (or `--config` / `TORII_CONFIG` / XDG fallback) with strict validation and `${env:...}` / `${file:...}` value expansion.
 - Inbound MCP transports: stdio, Streamable HTTP (`/mcp`), Unix socket (`jsonrpc`/`http`), and raw TCP JSON-RPC.
 - Outbound upstream transports: stdio child process, Streamable HTTP, Unix JSON-RPC/HTTP, and TCP JSON-RPC.
-- Per-session upstream isolation, eager or lazy upstream startup, reconnect backoff respecting `restart` policy, and idle session reaping.
 - Tool and prompt routing with namespaced names (`<upstream>__<name>`), resource and URI-template routing, completion forwarding, and debounced list-changed notification forwarding.
-- Outbound OAuth 2.1 (discovery, DCR, PKCE, `0600` atomic file credential/state stores, transparent token refresh) and inbound authentication (`none`, static `bearer`, or JWT `oauth` resource-server validation with JWKS caching and RFC 9728 protected-resource metadata).
-- Embedded Svelte status and OAuth management console with `/api/status`, `/api/upstreams`, `/api/upstreams/{id}/authorize`, `/api/upstreams/{id}/auth`, `/api/upstreams/{id}/reconnect`, `/api/config`, `/api/events`, `/oauth/callback`, and `/.well-known/oauth-protected-resource`.
+- Outbound OAuth 2.1 (discovery, DCR, PKCE, atomic credential/state stores, transparent token refresh) and inbound authentication (`none`, static `bearer`, or JWT `oauth` resource-server validation with JWKS caching and RFC 9728 protected-resource metadata).
 
-## Configuration
 
-All runtime configuration lives in `config/toriimcp/`:
+# Instalation
 
-- `config/toriimcp/torii.toml` - main config
-- `config/toriimcp/torii.toml.example` - example
-- `config/toriimcp/auth/` - OAuth/token state (local)
-- `config/toriimcp/state/` - runtime state (local)
+for now, this repo doesn have any releses plan. maybe in the future. 
 
-See `config/toriimcp/torii.toml.example`.
-
-## Run
+## Run from source
 
 ```bash
-cargo run -- --config ./config/toriimcp/torii.toml
+# clone repo
+git clone https://github.com/ReazonGd/torii-mcp
+
+# build front end 
+cd torii-mcp/fe
+npm i
+npm run build
+
+# run the proxy
+cd ../
+cargo run
 ```
 
-Check config only (secrets redacted):
+
+Useful CLI flags:
 
 ```bash
-cargo run -- --config ./config/toriimcp/torii.toml --check-config
+cargo run -- --help
+# check config file
+cargo run -- --config ~/.config/toriimcp/torii.toml --check-config
+# keep server running while the stdio close
+cargo run -- --exit-on-stdio-close false
 ```
 
-## Frontend
+# Configuration
 
-The `fe/` app is an OAuth and status console (configuration remains file-based in TOML).
+Torii configuration is file-based (.toml). first Torii will search for current directory first then the default location in user config directory (`~/.config/toriimcp/torii.toml`). config file also can be pass by argument `--config ~/.config/toriimcp/torii.toml`. [see more](./docs/configuration.md#file-location)
 
-```bash
-cd fe
-bun install
-bun run build
+when file config is not exist, Torii will copy example conf ([./config/toriimcp/torii.toml.example](./config/toriimcp/torii.toml.example)) to the user config folder.
+
+## Transports and routing
+
+Inbound transports are configured under [server config](./docs/configuration.md#server-configuration) (`stdio`, `http`, `unix`, `tcp`).Upstreams are configured under [upstream](./docs/configuration.md#upstream) and can use `stdio`, `http`, `unix`, or `tcp` transports. Tools and prompts are exposed as namespaced names:
+
+- `<tool_prefix|upstream_id>__<tool_name>`
+- `<tool_prefix|upstream_id>__<prompt_name>`
+
+this is example of conecting Torii to zotero mcp
+```toml
+[upstreams.zotero]
+env = { "ZOTERO_LOCAL" = "true" }
+enabled = true
+transport = "stdio"
+command = "zotero-mcp"
+args = []
+inherit_env = true
+cwd = "/mnt/Documents/code/experiment/mcp-text-editor"
+tool_prefix = "zotero"
 ```
 
-## Verification
+[see full documentation](./docs/configuration.md)
 
-```bash
-cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
-```
+# notes
+
+yes, this repo is vibe coded.

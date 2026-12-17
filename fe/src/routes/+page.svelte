@@ -3,6 +3,7 @@
 		name: string;
 		version: string;
 		upstreams: number;
+		active_sessions: number;
 		auth_mode: string;
 		transports: { stdio: boolean; http: boolean; unix: boolean; tcp: boolean };
 	};

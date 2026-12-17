@@ -134,7 +134,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             shutdown_timeout_secs: 5,
-            exit_on_stdio_close: ExitOnStdioClose::False,
+            exit_on_stdio_close: ExitOnStdioClose::True,
             stdio: StdioConfig::default(),
             http: HttpConfig::default(),
             unix: UnixConfig::default(),

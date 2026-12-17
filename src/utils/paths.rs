@@ -5,7 +5,7 @@ pub const PROJECT_CONFIG_RELATIVE: &str = "config/toriimcp/torii.toml";
 pub const CONFIG_ENV: &str = "TORII_CONFIG";
 
 #[doc = "Directory name used below the user configuration directory."]
-pub const GLOBAL_CONFIG_DIR: &str = "torii-mcp";
+pub const GLOBAL_CONFIG_DIR: &str = "toriimcp";
 
 #[doc = "File name of the main configuration file."]
 pub const CONFIG_FILE_NAME: &str = "torii.toml";
@@ -127,6 +127,47 @@ pub fn discover_config_from(
     }
 
     Err(ConfigDiscoveryError::NotFound { searched })
+}
+
+const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../../config/toriimcp/torii.toml.example");
+
+#[doc = "Create a default configuration file at the given path when none exists."]
+pub fn bootstrap_default_config_at(path: &std::path::Path) -> Result<bool, std::io::Error> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let auth = parent.join("auth");
+        let state = parent.join("state");
+        std::fs::create_dir_all(&auth)?;
+        std::fs::create_dir_all(&state)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    crate::auth::store::atomic_write(path, DEFAULT_CONFIG_TEMPLATE.as_bytes(), 0o600)?;
+    Ok(true)
+}
+
+#[doc = "Create a default configuration file at the global XDG path when none exists."]
+pub fn bootstrap_default_config() -> Result<(std::path::PathBuf, bool), std::io::Error> {
+    let Some(path) = global_config_path() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no global config path available",
+        ));
+    };
+    let created = bootstrap_default_config_at(&path)?;
+    Ok((path, created))
 }
 
 #[doc = "Return the per-user configuration file location when it is known."]
@@ -287,5 +328,26 @@ mod tests {
         assert!(text.contains("no configuration file found"));
         assert!(text.contains("config/toriimcp/torii.toml"));
         assert!(text.contains(CONFIG_ENV));
+    }
+
+    #[test]
+    fn bootstrap_default_config_creates_file_and_dirs_without_overwrite() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path().join("toriimcp").join("torii.toml");
+
+        let created = bootstrap_default_config_at(&path).expect("bootstrap succeeds");
+        assert!(created);
+        assert!(path.is_file());
+        assert!(root.path().join("toriimcp/auth").is_dir());
+        assert!(root.path().join("toriimcp/state").is_dir());
+
+        let contents = fs::read_to_string(&path).expect("read config");
+        assert!(contents.contains("[torii]"));
+
+        fs::write(&path, "custom = true\n").expect("overwrite");
+        let created_again = bootstrap_default_config_at(&path).expect("bootstrap succeeds");
+        assert!(!created_again);
+        let contents_after = fs::read_to_string(&path).expect("read config");
+        assert_eq!(contents_after, "custom = true\n");
     }
 }

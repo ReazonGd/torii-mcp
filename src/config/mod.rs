@@ -537,6 +537,12 @@ impl Validator {
                 self.reject_present(base, "address", upstream.address.is_some());
             }
             UpstreamTransport::Unix => {
+                if !cfg!(unix) {
+                    self.push(
+                        format!("{base}.transport"),
+                        "Unix sockets are not supported on this platform",
+                    );
+                }
                 if upstream.path.is_none() {
                     self.push(format!("{base}.path"), "is required when transport is unix");
                 }
@@ -855,7 +861,7 @@ enabled = false
         assert_eq!(loaded.config.torii.name, "test");
         assert_eq!(
             loaded.config.server.exit_on_stdio_close,
-            ExitOnStdioClose::False
+            ExitOnStdioClose::True
         );
     }
 

@@ -1,3 +1,4 @@
+torii.toml
 auth/*
 !auth/.gitkeep
 state/*

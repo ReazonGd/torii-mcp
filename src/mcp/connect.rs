@@ -3,19 +3,25 @@ use std::time::Duration;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::InitializeRequestParams;
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceExt};
+use rmcp::transport::StreamableHttpClientTransport;
+#[cfg(unix)]
+use rmcp::transport::UnixSocketHttpClient;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
-use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::outbound::AuthRegistry;
-use crate::config::{OutboundAuthKind, UnixMode, UpstreamConfig, UpstreamTransport};
+#[cfg(unix)]
+use crate::config::UnixMode;
+use crate::config::{OutboundAuthKind, UpstreamConfig, UpstreamTransport};
 
 use super::error::{ProxyError, Result};
 use super::upstream::{UpstreamClientHandler, UpstreamConnection, client_info};
@@ -51,7 +57,13 @@ where
         match config.transport {
             UpstreamTransport::Stdio => connect_stdio(id, config, service, ct.clone()).await,
             UpstreamTransport::Http => connect_http(id, config, auth, service, ct.clone()).await,
+            #[cfg(unix)]
             UpstreamTransport::Unix => connect_unix(id, config, service, ct.clone()).await,
+            #[cfg(not(unix))]
+            UpstreamTransport::Unix => Err(ProxyError::UnsupportedTransport {
+                transport: config.transport.as_str().to_string(),
+                message: "unix upstream transport is not supported on this platform".to_string(),
+            }),
             UpstreamTransport::Tcp => connect_tcp(id, config, service, ct.clone()).await,
             UpstreamTransport::InMemory => Err(ProxyError::UnsupportedTransport {
                 transport: config.transport.as_str().to_string(),
@@ -225,6 +237,7 @@ fn extract_auth_challenge(error: &ClientInitializeError) -> Option<Option<String
     }
 }
 
+#[cfg(unix)]
 async fn connect_unix<H>(
     id: &str,
     config: &UpstreamConfig,

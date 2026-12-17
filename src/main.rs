@@ -32,7 +32,23 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
-    let mut loaded = LoadedConfig::load(cli.config.as_deref())?;
+    let mut bootstrapped: Option<PathBuf> = None;
+    let mut loaded = match LoadedConfig::load(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(toriilib::config::ConfigError::Discovery(
+            toriilib::utils::paths::ConfigDiscoveryError::NotFound { .. },
+        )) if cli.config.is_none()
+            && std::env::var_os(toriilib::utils::paths::CONFIG_ENV).is_none() =>
+        {
+            let (path, created) = toriilib::utils::paths::bootstrap_default_config()?;
+            if created {
+                eprintln!("created default config: {}", path.display());
+                bootstrapped = Some(path.clone());
+            }
+            LoadedConfig::load(Some(path.as_path()))?
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     if let Some(mode) = cli.exit_on_stdio_close {
         loaded.config.server.exit_on_stdio_close = mode;
@@ -45,6 +61,10 @@ async fn main() -> anyhow::Result<()> {
 
     prepare_log();
     loaded.dirs.ensure()?;
+
+    if let Some(path) = bootstrapped {
+        info!(path = %path.display(), "created default config");
+    }
 
     info!(
         path = %loaded.path.display(),
