@@ -1,5 +1,9 @@
-# Torii MCP
+<p align="center">
+  <img src="./fe/static/favico.png" alt="torii" width="120" height="120">
+</p>
 
+
+# Torii MCP
 Torii MCP is a MCP proxy that aggregates multiple upstream MCP servers into a single MCP endpoint.
 
 # why
@@ -33,6 +37,11 @@ npm run build
 # run the proxy
 cd ../
 cargo run
+
+# install torii
+cargo install --path .
+# then run it
+torii-mcp
 ```
 
 
