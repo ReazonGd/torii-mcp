@@ -143,6 +143,18 @@ clock_skew_secs = 30
 | `session_idle_timeout_secs` | integer | `0` | Idle session timeout. `0` disables idle reaping. |
 | `strict_catalog` | bool | `false` | When `true`, catalog build fails on upstream errors; when `false`, unavailable upstreams can be skipped with warnings. |
 
+## Logging
+
+Logs are written to stderr because stdout is reserved for MCP stdio traffic. The `RUST_LOG` environment variable controls the filter, and `.env` values are loaded before logging starts. Without `RUST_LOG`, the level is `info`.
+
+The library log target is `toriilib`; the binary target is `torii-mcp`. Use targeted filters to inspect catalog diagnostics:
+
+```bash
+RUST_LOG=toriilib=debug,rmcp=debug torii-mcp --config /path/to/torii.toml
+```
+
+`debug` logs show per-upstream tool/prompt/resource counts, reconnect probes, and catalog build results. `warn` logs identify upstreams skipped because listing failed, or items rejected because of a name-too-long error or a collision. With `proxy.strict_catalog = true`, those failures fail the catalog request instead of being skipped.
+
 ## Upsteam `[upstreams.<id>]`
 
 The map key `<id>` is the upstream identifier. It must not be empty and may contain only ASCII letters/digits plus `.`, `_`, `-`.

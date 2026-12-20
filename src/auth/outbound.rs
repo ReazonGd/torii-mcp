@@ -16,7 +16,7 @@ use crate::config::{ConfigDirs, OutboundAuthKind, UpstreamConfig};
 use super::store::{FileCredentialStore, FileStateStore};
 
 #[doc = "Runtime status of an upstream connection."]
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct UpstreamRuntimeState {
     #[doc = "Lifecycle state label such as idle, ready, needs_auth, error, or disabled."]
     pub status: String,
@@ -115,54 +115,69 @@ impl AuthRegistry {
 
     #[doc = "Record that an upstream requires OAuth authorization with an optional challenge."]
     pub async fn record_auth_required(&self, upstream_id: &str, challenge: Option<String>) {
-        let mut map = self.runtime.write().await;
-        let entry = map.entry(upstream_id.to_string()).or_default();
-        entry.status = "needs_auth".to_string();
-        entry.needs_auth = true;
-        if challenge.is_some() {
-            entry.last_challenge = challenge;
+        let changed = {
+            let mut map = self.runtime.write().await;
+            let entry = map.entry(upstream_id.to_string()).or_default();
+            let previous = entry.clone();
+            entry.status = "needs_auth".to_string();
+            entry.needs_auth = true;
+            if challenge.is_some() {
+                entry.last_challenge = challenge;
+            }
+            entry.last_error = Some("authorization required".to_string());
+            previous != *entry
+        };
+        if changed {
+            self.emit_event(
+                "upstream_needs_auth",
+                Some(upstream_id.to_string()),
+                format!("upstream `{upstream_id}` requires authorization"),
+            );
         }
-        entry.last_error = Some("authorization required".to_string());
-        drop(map);
-        self.emit_event(
-            "upstream_needs_auth",
-            Some(upstream_id.to_string()),
-            format!("upstream `{upstream_id}` requires authorization"),
-        );
     }
 
     #[doc = "Record that an upstream connected and contributed tools."]
     pub async fn record_ready(&self, upstream_id: &str, tools: usize) {
-        let mut map = self.runtime.write().await;
-        let entry = map.entry(upstream_id.to_string()).or_default();
-        entry.status = "ready".to_string();
-        entry.needs_auth = false;
-        entry.last_challenge = None;
-        entry.last_error = None;
-        entry.tools = tools;
-        drop(map);
-        self.emit_event(
-            "upstream_ready",
-            Some(upstream_id.to_string()),
-            format!("upstream `{upstream_id}` is ready ({tools} tools)"),
-        );
+        let changed = {
+            let mut map = self.runtime.write().await;
+            let entry = map.entry(upstream_id.to_string()).or_default();
+            let previous = entry.clone();
+            entry.status = "ready".to_string();
+            entry.needs_auth = false;
+            entry.last_challenge = None;
+            entry.last_error = None;
+            entry.tools = tools;
+            previous != *entry
+        };
+        if changed {
+            self.emit_event(
+                "upstream_ready",
+                Some(upstream_id.to_string()),
+                format!("upstream `{upstream_id}` is ready ({tools} tools)"),
+            );
+        }
     }
 
     #[doc = "Record a connection or catalog failure for an upstream."]
     pub async fn record_error(&self, upstream_id: &str, message: impl Into<String>) {
         let message = message.into();
-        let mut map = self.runtime.write().await;
-        let entry = map.entry(upstream_id.to_string()).or_default();
-        if !entry.needs_auth {
-            entry.status = "error".to_string();
+        let changed = {
+            let mut map = self.runtime.write().await;
+            let entry = map.entry(upstream_id.to_string()).or_default();
+            let previous = entry.clone();
+            if !entry.needs_auth {
+                entry.status = "error".to_string();
+            }
+            entry.last_error = Some(message.clone());
+            previous != *entry
+        };
+        if changed {
+            self.emit_event(
+                "upstream_error",
+                Some(upstream_id.to_string()),
+                format!("upstream `{upstream_id}` error: {message}"),
+            );
         }
-        entry.last_error = Some(message.clone());
-        drop(map);
-        self.emit_event(
-            "upstream_error",
-            Some(upstream_id.to_string()),
-            format!("upstream `{upstream_id}` error: {message}"),
-        );
     }
 
     #[doc = "Return the last known runtime state for an upstream."]
@@ -430,4 +445,55 @@ fn extract_state_param(authorization_url: &str) -> Option<String> {
         .query_pairs()
         .find(|(key, _)| key == "state")
         .map(|(_, value)| value.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    fn registry() -> AuthRegistry {
+        let root = tempfile::tempdir().expect("tempdir").keep();
+        AuthRegistry::new(ConfigDirs {
+            root: root.clone(),
+            auth: root.join("auth"),
+            state: root.join("state"),
+        })
+    }
+
+    #[tokio::test]
+    async fn record_ready_only_emits_when_state_changes() {
+        let registry = registry();
+        let mut receiver = registry.subscribe();
+
+        registry.record_ready("alpha", 2).await;
+        assert_eq!(
+            receiver.try_recv().expect("first event").kind,
+            "upstream_ready"
+        );
+
+        registry.record_ready("alpha", 2).await;
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+
+        registry.record_ready("alpha", 3).await;
+        assert_eq!(
+            receiver.try_recv().expect("changed event").kind,
+            "upstream_ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_error_only_emits_when_state_changes() {
+        let registry = registry();
+        let mut receiver = registry.subscribe();
+
+        registry.record_error("alpha", "boom").await;
+        assert_eq!(
+            receiver.try_recv().expect("first event").kind,
+            "upstream_error"
+        );
+
+        registry.record_error("alpha", "boom").await;
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    }
 }

@@ -4,18 +4,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    Router,
+    Json, Router,
     extract::State,
     http::{Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use futures::FutureExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
@@ -26,10 +28,10 @@ use crate::auth::outbound::AuthRegistry;
 use crate::config::UnixMode;
 use crate::config::{Config, InboundAuthMode};
 use crate::routes::api::{
-    ApiState, authorize, config_summary, events, list_upstreams, logout, reconnect, status,
+    ApiState, authorize, catalog, config_summary, events, list_upstreams, logout, reconnect, status,
 };
 use crate::routes::oauth;
-use crate::routes::spa::spa_handler;
+use crate::routes::spa::{WebFiles, spa_handler};
 
 use super::handler::ToriiHandler;
 use super::session::{Session, SessionRegistry};
@@ -166,6 +168,7 @@ impl Hub {
             jwt: self.jwt.clone(),
             auth: self.auth.clone(),
             sessions: self.sessions.clone(),
+            catalog_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -222,6 +225,7 @@ impl Hub {
             .route("/api/upstreams/{id}/authorize", post(authorize))
             .route("/api/upstreams/{id}/auth", delete(logout))
             .route("/api/upstreams/{id}/reconnect", post(reconnect))
+            .route("/api/catalog", get(catalog))
             .route("/api/config", get(config_summary))
             .route("/api/events", get(events))
             .nest_service(mcp_path, service)
@@ -239,6 +243,7 @@ impl Hub {
             .merge(protected)
             .fallback(spa_handler)
             .layer(TraceLayer::new_for_http())
+            .layer(middleware::from_fn(catch_api_panic))
             .with_state(api_state)
     }
 
@@ -270,6 +275,9 @@ impl Hub {
         let path = normalize_path(&self.config.server.http.path);
         let app = self.http_router(&path);
         let listener = TcpListener::bind(bind).await?;
+        if WebFiles::get("index.html").is_none() {
+            error!("embedded frontend is missing; build fe before starting torii-mcp");
+        }
         info!(%bind, path = %path, "http listener started");
 
         axum::serve(listener, app)
@@ -414,6 +422,29 @@ async fn shutdown_signal(shutdown: CancellationToken) {
     }
 
     info!("shutdown signal received");
+}
+
+#[doc = "Convert handler panics into logged JSON responses."]
+async fn catch_api_panic(request: Request<axum::body::Body>, next: Next) -> Response {
+    match std::panic::AssertUnwindSafe(next.run(request))
+        .catch_unwind()
+        .await
+    {
+        Ok(response) => response,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|value| (*value).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            error!(panic = %message, "request handler panicked");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal error" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[doc = "Enforce configured inbound authentication and attach WWW-Authenticate challenges."]

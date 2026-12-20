@@ -137,6 +137,39 @@ impl Catalog {
         })
     }
 
+    #[doc = "Return tool routes in deterministic order."]
+    pub fn tool_routes(&self) -> impl Iterator<Item = &ToolRoute> {
+        self.tools.values()
+    }
+
+    #[doc = "Return prompt routes in deterministic order."]
+    pub fn prompt_routes(&self) -> impl Iterator<Item = &PromptRoute> {
+        self.prompts.values()
+    }
+
+    #[doc = "Return resource routes in deterministic order."]
+    pub fn resource_routes(&self) -> impl Iterator<Item = &ResourceRoute> {
+        self.resources.values()
+    }
+
+    #[doc = "Return resource template routes in deterministic order."]
+    pub fn resource_template_routes(&self) -> impl Iterator<Item = &ResourceTemplateRoute> {
+        self.resource_templates.values()
+    }
+
+    #[doc = "Remove every route contributed by an upstream."]
+    pub fn remove_upstream(&mut self, upstream_id: &str) {
+        self.tools
+            .retain(|_, route| route.upstream_id != upstream_id);
+        self.prompts
+            .retain(|_, route| route.upstream_id != upstream_id);
+        self.resources
+            .retain(|_, route| route.upstream_id != upstream_id);
+        self.resource_templates
+            .retain(|_, route| route.upstream_id != upstream_id);
+        self.upstream_tool_counts.remove(upstream_id);
+    }
+
     #[doc = "Insert a tool route, applying the configured collision policy."]
     pub fn insert_tool(
         &mut self,
