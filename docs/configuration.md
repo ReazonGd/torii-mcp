@@ -198,6 +198,7 @@ Used when `auth = "oauth"`.
 | `redirect_uri` | string or omitted | omitted | Redirect URI for OAuth callback. |
 | `application_type` | string or omitted | omitted | Client application type for dynamic registration. |
 | `resource` | string or omitted | omitted | Resource indicator for authorization request. |
+| `extra_auth_params` | table of string key/value | `{}` | Additional query parameters appended to the authorization URL (for example Google `access_type = "offline"` and `prompt = "consent"`). |
 
 ## example
 

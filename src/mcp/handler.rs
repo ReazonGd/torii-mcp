@@ -138,7 +138,12 @@ impl ServerHandler for ToriiHandler {
                     self.session.invalidate_catalog();
                     continue;
                 }
-                Err(error) => return Err(error.into_mcp()),
+                Err(error) => {
+                    self.session
+                        .handle_upstream_error(&route.upstream_id, &error)
+                        .await;
+                    return Err(error.into_mcp());
+                }
             }
         }
 
@@ -174,11 +179,16 @@ impl ServerHandler for ToriiHandler {
             .map_err(ProxyError::into_mcp)?;
         let mut forwarded = request;
         forwarded.name = route.original_name.clone();
-        upstream
-            .get_prompt(forwarded, context.ct.clone())
-            .await
-            .map(rmcp::model::GetPromptResponse::Complete)
-            .map_err(ProxyError::into_mcp)
+        let result = upstream.get_prompt(forwarded, context.ct.clone()).await;
+        match result {
+            Ok(value) => Ok(rmcp::model::GetPromptResponse::Complete(value)),
+            Err(error) => {
+                self.session
+                    .handle_upstream_error(&route.upstream_id, &error)
+                    .await;
+                Err(error.into_mcp())
+            }
+        }
     }
 
     async fn list_resources(
@@ -228,11 +238,16 @@ impl ServerHandler for ToriiHandler {
             .map_err(ProxyError::into_mcp)?;
         let mut forwarded = request;
         forwarded.uri = original_uri;
-        upstream
-            .read_resource(forwarded, context.ct.clone())
-            .await
-            .map(rmcp::model::ReadResourceResponse::Complete)
-            .map_err(ProxyError::into_mcp)
+        let result = upstream.read_resource(forwarded, context.ct.clone()).await;
+        match result {
+            Ok(value) => Ok(rmcp::model::ReadResourceResponse::Complete(value)),
+            Err(error) => {
+                self.session
+                    .handle_upstream_error(&upstream_id, &error)
+                    .await;
+                Err(error.into_mcp())
+            }
+        }
     }
 
     async fn complete(
@@ -255,10 +270,16 @@ impl ServerHandler for ToriiHandler {
                     .upstream(&upstream_id)
                     .await
                     .map_err(ProxyError::into_mcp)?;
-                upstream
-                    .complete(forwarded, context.ct.clone())
-                    .await
-                    .map_err(ProxyError::into_mcp)
+                let result = upstream.complete(forwarded, context.ct.clone()).await;
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        self.session
+                            .handle_upstream_error(&upstream_id, &error)
+                            .await;
+                        Err(error.into_mcp())
+                    }
+                }
             }
             rmcp::model::Reference::Resource(template) => {
                 let route = catalog
@@ -277,10 +298,16 @@ impl ServerHandler for ToriiHandler {
                     .upstream(&upstream_id)
                     .await
                     .map_err(ProxyError::into_mcp)?;
-                upstream
-                    .complete(forwarded, context.ct.clone())
-                    .await
-                    .map_err(ProxyError::into_mcp)
+                let result = upstream.complete(forwarded, context.ct.clone()).await;
+                match result {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        self.session
+                            .handle_upstream_error(&upstream_id, &error)
+                            .await;
+                        Err(error.into_mcp())
+                    }
+                }
             }
             _ => Err(McpError::invalid_params(
                 "unsupported completion reference type".to_string(),

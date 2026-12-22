@@ -97,4 +97,7 @@ pub struct OutboundOAuthConfig {
     #[doc = "Resource indicator requested with the authorization request."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    #[doc = "Additional query parameters appended to the authorization URL."]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra_auth_params: std::collections::BTreeMap<String, String>,
 }

@@ -330,7 +330,19 @@ impl AuthRegistry {
 
         let mut state_machine = OAuthState::Unauthorized(manager);
         state_machine.start_authorization(request).await?;
-        let url = state_machine.get_authorization_url().await?;
+        let mut url = state_machine.get_authorization_url().await?;
+        if !oauth.extra_auth_params.is_empty() {
+            let mut parsed = url::Url::parse(&url).map_err(|source| {
+                AuthError::AuthorizationFailed(format!("invalid authorization url: {source}"))
+            })?;
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                for (name, value) in &oauth.extra_auth_params {
+                    pairs.append_pair(name, value);
+                }
+            }
+            url = parsed.into();
+        }
 
         if let Some(csrf_token) = extract_state_param(&url) {
             self.csrf_to_upstream

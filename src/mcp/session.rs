@@ -269,6 +269,27 @@ impl Session {
         }
     }
 
+    pub(crate) async fn handle_upstream_error(&self, upstream_id: &str, error: &ProxyError) {
+        if let Some(challenge) = auth_challenge(error) {
+            let is_oauth = self
+                .config
+                .upstreams
+                .get(upstream_id)
+                .is_some_and(|config| config.auth == crate::config::OutboundAuthKind::Oauth);
+            if is_oauth {
+                self.remove_upstream(upstream_id).await;
+                self.invalidate_catalog();
+                if let Some(auth) = &self.auth {
+                    auth.record_auth_required(upstream_id, challenge).await;
+                }
+                return;
+            }
+        }
+        if let Some(auth) = &self.auth {
+            auth.record_error(upstream_id, error.to_string()).await;
+        }
+    }
+
     #[doc = "Connect all enabled upstreams configured with eager startup."]
     pub fn warm_up_eager(self: &Arc<Self>) {
         for (id, config) in &self.config.upstreams {
@@ -476,10 +497,7 @@ impl Session {
         let running = match tokio::time::timeout(startup, connect).await {
             Ok(Ok(running)) => running,
             Ok(Err(error)) => {
-                if let Some(auth) = &self.auth {
-                    auth.record_error(&upstream_id_owned, error.to_string())
-                        .await;
-                }
+                self.handle_upstream_error(&upstream_id_owned, &error).await;
                 return Err(error);
             }
             Err(_) => {
@@ -487,10 +505,7 @@ impl Session {
                     operation: format!("connect upstream `{upstream_id_owned}`"),
                     timeout_secs: startup.as_secs().max(1),
                 };
-                if let Some(auth) = &self.auth {
-                    auth.record_error(&upstream_id_owned, error.to_string())
-                        .await;
-                }
+                self.handle_upstream_error(&upstream_id_owned, &error).await;
                 return Err(error);
             }
         };
@@ -535,6 +550,16 @@ impl Session {
             let session = self.clone();
             joins.push(tokio::spawn(async move {
                 debug!(upstream_id = %id, "building upstream catalog");
+                if let Some(auth) = session.auth() {
+                    let state = auth.runtime_state(&id, &config).await;
+                    if state.needs_auth && config.auth == crate::config::OutboundAuthKind::Oauth {
+                        session.remove_upstream(&id).await;
+                        return Err(ProxyError::UpstreamUnavailable {
+                            upstream: id.clone(),
+                            message: "authorization required".to_string(),
+                        });
+                    }
+                }
                 let result: Result<_> = async {
                     let connection = session.upstream(&id).await?;
 
@@ -593,6 +618,7 @@ impl Session {
                     }
                     Err(error) => {
                         warn!(upstream_id = %id, error = %error, "skipping upstream catalog");
+                        session.handle_upstream_error(&id, &error).await;
                         Err(error)
                     }
                 }
@@ -693,6 +719,45 @@ fn is_method_not_found(error: &ProxyError) -> bool {
             ..
         } => data.code == rmcp::model::ErrorCode(-32601),
         _ => false,
+    }
+}
+
+fn auth_challenge(error: &ProxyError) -> Option<Option<String>> {
+    match error {
+        ProxyError::Upstream { source, .. } if source.is_authorization_required() => {
+            Some(source.auth_challenge().map(str::to_string))
+        }
+        ProxyError::Upstream { source, .. } => {
+            if let Some(challenge) = source.auth_challenge() {
+                return Some(Some(challenge.to_string()));
+            }
+            let message = source.to_string().to_ascii_lowercase();
+            if message.contains("oauth authorization required")
+                || message.contains("token refresh not possible")
+                || message.contains("re-authorization required")
+                || message.contains("authorization required")
+                || message.contains("http 401")
+                || message.contains("http 403")
+            {
+                return Some(None);
+            }
+            None
+        }
+        ProxyError::UpstreamUnavailable { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("oauth authorization required")
+                || lower.contains("token refresh not possible")
+                || lower.contains("re-authorization required")
+                || lower.contains("authorization required")
+                || lower.contains("http 401")
+                || lower.contains("http 403")
+            {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 

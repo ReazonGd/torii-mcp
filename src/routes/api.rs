@@ -336,10 +336,11 @@ pub async fn reconnect(State(state): State<ApiState>, Path(id): Path<String>) ->
             Ok(())
         }
         .await;
-        probe.close().await;
         if let Err(error) = &result {
             warn!(upstream_id = %id, error = %error, "upstream reconnect probe failed");
+            probe.handle_upstream_error(&id, error).await;
         }
+        probe.close().await;
         if let Err(error) = result {
             return (
                 StatusCode::BAD_GATEWAY,
