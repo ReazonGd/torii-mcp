@@ -44,6 +44,7 @@ pub struct Hub {
     jwt: Option<JwtValidator>,
     sessions: SessionRegistry,
     catalog_cache: Arc<RwLock<Option<Arc<super::catalog::Catalog>>>>,
+    shared_session: Option<Arc<Session>>,
 }
 
 impl Hub {
@@ -55,13 +56,28 @@ impl Hub {
         {
             jwt = Some(JwtValidator::new(oauth));
         }
+        let shutdown = CancellationToken::new();
+        let sessions = SessionRegistry::new();
+        let catalog_cache = Arc::new(RwLock::new(None));
+        let shared_session =
+            (config.proxy.isolation == crate::config::IsolationMode::Shared).then(|| {
+                let session = Session::with_auth_and_catalog_fallback(
+                    config.clone(),
+                    shutdown.child_token(),
+                    auth.clone(),
+                    catalog_cache.clone(),
+                );
+                let _ = sessions.register(session.clone());
+                session
+            });
         Self {
             config,
-            shutdown: CancellationToken::new(),
+            shutdown,
             auth,
             jwt,
-            sessions: SessionRegistry::new(),
-            catalog_cache: Arc::new(RwLock::new(None)),
+            sessions,
+            catalog_cache,
+            shared_session,
         }
     }
 
@@ -74,7 +90,7 @@ impl Hub {
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let mut join_set = tokio::task::JoinSet::new();
 
-        if self.config.proxy.session_idle_timeout_secs > 0 {
+        if self.config.proxy.session_idle_timeout_secs > 0 && self.shared_session.is_none() {
             let hub = self.clone();
             join_set.spawn(async move {
                 hub.run_idle_reaper().await;
@@ -149,6 +165,16 @@ impl Hub {
     }
 
     fn make_handler(&self) -> (uuid::Uuid, ToriiHandler) {
+        if let Some(shared) = &self.shared_session {
+            return (
+                uuid::Uuid::nil(),
+                ToriiHandler::new(
+                    shared.clone(),
+                    self.config.torii.name.clone(),
+                    self.config.torii.instructions.clone(),
+                ),
+            );
+        }
         let session = Session::with_auth_and_catalog_fallback(
             self.config.clone(),
             self.shutdown.child_token(),
@@ -191,7 +217,15 @@ impl Hub {
         let auth = self.auth.clone();
         let sessions = self.sessions.clone();
         let catalog_cache = self.catalog_cache.clone();
+        let shared_session = self.shared_session.clone();
         let factory = move || {
+            if let Some(shared) = &shared_session {
+                return Ok(ToriiHandler::new(
+                    shared.clone(),
+                    config.torii.name.clone(),
+                    config.torii.instructions.clone(),
+                ));
+            }
             let session = Session::with_auth_and_catalog_fallback(
                 config.clone(),
                 shutdown.child_token(),

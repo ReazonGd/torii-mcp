@@ -45,6 +45,8 @@ pub enum IsolationMode {
     #[doc = "Every downstream session owns its own set of upstream connections."]
     #[default]
     Session,
+    #[doc = "All downstream sessions share one set of upstream connections."]
+    Shared,
 }
 
 #[doc = "Strategy for exposing upstream tools to downstream clients."]

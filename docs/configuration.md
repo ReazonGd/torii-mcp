@@ -138,7 +138,7 @@ clock_skew_secs = 30
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `isolation` | `"session"` | `"session"` | Downstream session isolation mode. |
+| `isolation` | `"session" \| "shared"` | `"session"` | `"session"` isolates upstream connections per downstream session; `"shared"` reuses one upstream pool across all clients. |
 | `tool_mode` | `"direct" \| "meta"` | `"direct"` | `"direct"` exposes all namespaced upstream tools; `"meta"` exposes `torii_search_tools`, `torii_describe_tool`, and `torii_call_tool`. |
 | `list_refresh_debounce_ms` | integer | `250` | Debounce for upstream list-change refresh/notifications. |
 | `session_idle_timeout_secs` | integer | `0` | Idle session timeout. `0` disables idle reaping. |

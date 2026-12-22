@@ -147,7 +147,7 @@ pub struct Session {
     server_name: String,
     shutdown: CancellationToken,
     auth: Option<AuthRegistry>,
-    downstream_peer: OnceLock<rmcp::service::Peer<RoleServer>>,
+    downstream_peers: std::sync::RwLock<Vec<rmcp::service::Peer<RoleServer>>>,
     downstream_info: OnceLock<InitializeRequestParams>,
     upstreams: Mutex<HashMap<String, Arc<UpstreamConnection<SessionClientHandlerWithInfo>>>>,
     connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -168,7 +168,7 @@ impl Session {
             config,
             shutdown,
             auth: None,
-            downstream_peer: OnceLock::new(),
+            downstream_peers: std::sync::RwLock::new(Vec::new()),
             downstream_info: OnceLock::new(),
             upstreams: Mutex::new(HashMap::new()),
             connect_locks: Mutex::new(HashMap::new()),
@@ -208,7 +208,7 @@ impl Session {
             config,
             shutdown,
             auth: Some(auth),
-            downstream_peer: OnceLock::new(),
+            downstream_peers: std::sync::RwLock::new(Vec::new()),
             downstream_info: OnceLock::new(),
             upstreams: Mutex::new(HashMap::new()),
             connect_locks: Mutex::new(HashMap::new()),
@@ -239,7 +239,14 @@ impl Session {
 
     #[doc = "Store the downstream peer handle after initialization."]
     pub fn set_downstream_peer(&self, peer: rmcp::service::Peer<RoleServer>) {
-        let _ = self.downstream_peer.set(peer);
+        let mut peers = self
+            .downstream_peers
+            .write()
+            .expect("downstream_peers lock poisoned");
+        if self.config.proxy.isolation == crate::config::IsolationMode::Session {
+            peers.clear();
+        }
+        peers.push(peer);
     }
 
     #[doc = "Store downstream initialization parameters."]
@@ -254,7 +261,19 @@ impl Session {
 
     #[doc = "Return the downstream peer if available."]
     pub fn downstream_peer(&self) -> Option<rmcp::service::Peer<RoleServer>> {
-        self.downstream_peer.get().cloned()
+        self.downstream_peers
+            .read()
+            .expect("downstream_peers lock poisoned")
+            .last()
+            .cloned()
+    }
+
+    #[doc = "Return all registered downstream peers."]
+    pub fn downstream_peers(&self) -> Vec<rmcp::service::Peer<RoleServer>> {
+        self.downstream_peers
+            .read()
+            .expect("downstream_peers lock poisoned")
+            .clone()
     }
 
     #[doc = "Return the outbound OAuth registry if configured."]
@@ -364,7 +383,7 @@ impl Session {
     }
 
     async fn notify_all_lists_changed(&self) {
-        if let Some(peer) = self.downstream_peer() {
+        for peer in self.downstream_peers() {
             if self.config.proxy.tool_mode == crate::config::ToolMode::Direct {
                 let _ = peer.notify_tool_list_changed().await;
             }
@@ -396,7 +415,7 @@ impl Session {
                 *pending = 0;
                 value
             };
-            if let Some(peer) = session.downstream_peer() {
+            for peer in session.downstream_peers() {
                 if flags & REFRESH_TOOLS != 0
                     && session.config.proxy.tool_mode == crate::config::ToolMode::Direct
                 {
