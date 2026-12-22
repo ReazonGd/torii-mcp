@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ListToolsResult, ServerCapabilities,
     ServerConfig as McpServerConfig,
@@ -8,13 +12,17 @@ use rmcp::model::{
 use rmcp::service::ServiceExt;
 use rmcp::{ServerHandler, transport::async_rw::AsyncRwTransport};
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+use toriilib::auth::outbound::AuthRegistry;
 use toriilib::config::{
-    Config, ExposeKind, IdentityConfig, ProxyConfig, ServerConfig, UpstreamConfig,
+    Config, ConfigDirs, ExposeKind, IdentityConfig, ProxyConfig, ServerConfig, UpstreamConfig,
     UpstreamTransport,
 };
+use toriilib::mcp::catalog::Catalog;
 use toriilib::mcp::handler::ToriiHandler;
-use toriilib::mcp::session::Session;
+use toriilib::mcp::session::{Session, SessionRegistry};
+use toriilib::routes::api::{ApiState, catalog, reconnect};
 
 #[derive(Clone)]
 struct DummyServer {
@@ -85,6 +93,183 @@ async fn spawn_upstream(name: &str, tool_name: &str) -> std::net::SocketAddr {
         }
     });
     addr
+}
+
+#[derive(Clone)]
+struct TwoToolServer;
+
+impl ServerHandler for TwoToolServer {
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new(
+                "two-tools".to_string(),
+                "0.0.1",
+            ))
+            .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_11_25)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        let tools = vec![
+            rmcp::model::Tool::new(
+                "first".to_string(),
+                "first tool",
+                Arc::new(serde_json::Map::new()),
+            ),
+            rmcp::model::Tool::new(
+                "second".to_string(),
+                "second tool",
+                Arc::new(serde_json::Map::new()),
+            ),
+        ];
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        _request: CallToolRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        Ok(rmcp::model::CallToolResponse::Complete(
+            CallToolResult::success(vec![ContentBlock::text("ok".to_string())]),
+        ))
+    }
+}
+
+async fn spawn_two_tool_upstream() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (read, write) = tokio::io::split(stream);
+                let transport = AsyncRwTransport::new_server(read, write);
+                if let Ok(running) = TwoToolServer.serve(transport).await {
+                    let _ = running.waiting().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn api_state(config: Arc<Config>) -> ApiState {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dirs = ConfigDirs {
+        root: dir.path().to_path_buf(),
+        auth: dir.path().join("auth"),
+        state: dir.path().join("state"),
+    };
+    ApiState {
+        config,
+        jwt: None,
+        auth: AuthRegistry::new(dirs),
+        sessions: SessionRegistry::default(),
+        catalog_cache: Arc::new(RwLock::new(None::<Arc<Catalog>>)),
+    }
+}
+
+fn config_for(addr: std::net::SocketAddr) -> Arc<Config> {
+    let mut upstreams = BTreeMap::new();
+    upstreams.insert(
+        "alpha".to_string(),
+        UpstreamConfig {
+            transport: UpstreamTransport::Tcp,
+            address: Some(addr),
+            ..UpstreamConfig::default()
+        },
+    );
+    Arc::new(Config {
+        torii: IdentityConfig::default(),
+        server: ServerConfig::default(),
+        upstreams,
+        proxy: ProxyConfig::default(),
+    })
+}
+
+async fn catalog_names(state: ApiState) -> Vec<String> {
+    let response = catalog(State(state)).await;
+    let value = serde_json::to_value(response.0).expect("catalog json");
+    value["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| {
+            tool["exposed_name"]
+                .as_str()
+                .expect("exposed name")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_refreshes_console_catalog_without_active_session() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let addr = spawn_two_tool_upstream().await;
+        let mut state = api_state(config_for(addr));
+
+        let response = reconnect(State(state.clone()), Path("alpha".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut names = catalog_names(state.clone()).await;
+        names.sort();
+        assert_eq!(names, vec!["alpha__first", "alpha__second"]);
+
+        let second_addr = spawn_upstream("alpha", "first").await;
+        state.config = config_for(second_addr);
+        let response = reconnect(State(state.clone()), Path("alpha".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let names = catalog_names(state).await;
+        assert_eq!(names, vec!["alpha__first"]);
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_rebuilds_active_session_catalog() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let addr = spawn_two_tool_upstream().await;
+        let config = config_for(addr);
+        let state = api_state(config.clone());
+        let session = Session::new(config, CancellationToken::new());
+        state.sessions.register(session.clone());
+
+        let response = reconnect(State(state.clone()), Path("alpha".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut names = catalog_names(state).await;
+        names.sort();
+        assert_eq!(names, vec!["alpha__first", "alpha__second"]);
+        session.close().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_catalog_fails_when_an_upstream_is_unavailable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let mut config = (*config_for(addr)).clone();
+    config.proxy.strict_catalog = true;
+    let session = Session::new(Arc::new(config), CancellationToken::new());
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), session.catalog())
+        .await
+        .expect("timeout");
+    assert!(result.is_err());
+    session.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -811,6 +996,83 @@ async fn sessions_isolate_downstream_roots() {
         let b = run_with_roots(config.clone(), "file:///workspace/b").await;
         assert_eq!(a, "file:///workspace/a");
         assert_eq!(b, "file:///workspace/b");
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_upstream_connect_spawns_single_stdio_child() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let unique = format!(
+            "torii-test-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let marker_path = dir.join("spawned.txt");
+        let script_path = dir.join("dummy_stdio_spawn.py");
+        let script = format!(
+            r#"
+import sys, json
+with open({marker:?}, "a") as f:
+    f.write("spawned\n")
+    f.flush()
+for line in sys.stdin:
+    line=line.strip()
+    if not line:
+        continue
+    msg=json.loads(line)
+    method=msg.get("method")
+    msg_id=msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg_id,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"dummy-stdio","version":"0.0.1"}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg_id,"result":{{"tools":[{{"name":"ping","description":"Ping","inputSchema":{{"type":"object"}}}}]}}}}) + "\n")
+        sys.stdout.flush()
+    elif msg_id is not None:
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg_id,"error":{{"code":-32601,"message":"not found"}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+            marker = marker_path.display().to_string()
+        );
+        std::fs::write(&script_path, script).expect("write script");
+
+        let mut upstreams = BTreeMap::new();
+        upstreams.insert(
+            "child".to_string(),
+            UpstreamConfig {
+                transport: UpstreamTransport::Stdio,
+                command: Some("python3".to_string()),
+                args: vec!["-u".to_string(), script_path.display().to_string()],
+                ..UpstreamConfig::default()
+            },
+        );
+        let config = Arc::new(Config {
+            torii: IdentityConfig::default(),
+            server: ServerConfig::default(),
+            upstreams,
+            proxy: ProxyConfig::default(),
+        });
+        let session = Session::new(config.clone(), CancellationToken::new());
+
+        let (a, b) = tokio::join!(session.upstream("child"), session.upstream("child"));
+        let a = a.expect("first connect");
+        let b = b.expect("second connect");
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let marker = std::fs::read_to_string(&marker_path).expect("read marker");
+        let count = marker.lines().filter(|line| !line.is_empty()).count();
+        assert_eq!(count, 1, "stdio child spawned more than once: {marker:?}");
+
+        session.close().await;
     })
     .await
     .expect("timeout");

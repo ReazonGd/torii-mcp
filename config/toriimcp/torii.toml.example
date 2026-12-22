@@ -32,7 +32,8 @@ bind = "127.0.0.1:8765"
 mode = "none"
 
 [proxy]
-isolation = "session"
+isolation = "session" # "session" | "shared"
+tool_mode = "direct"
 list_refresh_debounce_ms = 250
 session_idle_timeout_secs = 0
 strict_catalog = false

@@ -13,6 +13,7 @@ use rmcp::model::{
 use rmcp::service::{NotificationContext, RequestContext, RoleClient, RoleServer};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::auth::outbound::AuthRegistry;
@@ -146,15 +147,17 @@ pub struct Session {
     server_name: String,
     shutdown: CancellationToken,
     auth: Option<AuthRegistry>,
-    downstream_peer: OnceLock<rmcp::service::Peer<RoleServer>>,
+    downstream_peers: std::sync::RwLock<Vec<rmcp::service::Peer<RoleServer>>>,
     downstream_info: OnceLock<InitializeRequestParams>,
     upstreams: Mutex<HashMap<String, Arc<UpstreamConnection<SessionClientHandlerWithInfo>>>>,
+    connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     reconnect_attempts: Mutex<HashMap<String, u32>>,
     catalog: RwLock<Option<Arc<Catalog>>>,
     catalog_lock: Mutex<()>,
     last_activity: std::sync::Mutex<Instant>,
     refresh_pending: Mutex<u8>,
     refresh_scheduled: AtomicBool,
+    catalog_fallback: Arc<tokio::sync::RwLock<Option<Arc<Catalog>>>>,
 }
 
 impl Session {
@@ -165,15 +168,17 @@ impl Session {
             config,
             shutdown,
             auth: None,
-            downstream_peer: OnceLock::new(),
+            downstream_peers: std::sync::RwLock::new(Vec::new()),
             downstream_info: OnceLock::new(),
             upstreams: Mutex::new(HashMap::new()),
+            connect_locks: Mutex::new(HashMap::new()),
             reconnect_attempts: Mutex::new(HashMap::new()),
             catalog: RwLock::new(None),
             catalog_lock: Mutex::new(()),
             last_activity: std::sync::Mutex::new(Instant::now()),
             refresh_pending: Mutex::new(0),
             refresh_scheduled: AtomicBool::new(false),
+            catalog_fallback: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
 
@@ -183,20 +188,37 @@ impl Session {
         shutdown: CancellationToken,
         auth: AuthRegistry,
     ) -> Arc<Self> {
+        Self::with_auth_and_catalog_fallback(
+            config,
+            shutdown,
+            auth,
+            Arc::new(tokio::sync::RwLock::new(None)),
+        )
+    }
+
+    #[doc = "Create a new session state with an outbound OAuth registry and a shared catalog fallback."]
+    pub fn with_auth_and_catalog_fallback(
+        config: Arc<Config>,
+        shutdown: CancellationToken,
+        auth: AuthRegistry,
+        catalog_fallback: Arc<tokio::sync::RwLock<Option<Arc<Catalog>>>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             server_name: config.torii.name.clone(),
             config,
             shutdown,
             auth: Some(auth),
-            downstream_peer: OnceLock::new(),
+            downstream_peers: std::sync::RwLock::new(Vec::new()),
             downstream_info: OnceLock::new(),
             upstreams: Mutex::new(HashMap::new()),
+            connect_locks: Mutex::new(HashMap::new()),
             reconnect_attempts: Mutex::new(HashMap::new()),
             catalog: RwLock::new(None),
             catalog_lock: Mutex::new(()),
             last_activity: std::sync::Mutex::new(Instant::now()),
             refresh_pending: Mutex::new(0),
             refresh_scheduled: AtomicBool::new(false),
+            catalog_fallback,
         })
     }
 
@@ -217,7 +239,14 @@ impl Session {
 
     #[doc = "Store the downstream peer handle after initialization."]
     pub fn set_downstream_peer(&self, peer: rmcp::service::Peer<RoleServer>) {
-        let _ = self.downstream_peer.set(peer);
+        let mut peers = self
+            .downstream_peers
+            .write()
+            .expect("downstream_peers lock poisoned");
+        if self.config.proxy.isolation == crate::config::IsolationMode::Session {
+            peers.clear();
+        }
+        peers.push(peer);
     }
 
     #[doc = "Store downstream initialization parameters."]
@@ -232,7 +261,19 @@ impl Session {
 
     #[doc = "Return the downstream peer if available."]
     pub fn downstream_peer(&self) -> Option<rmcp::service::Peer<RoleServer>> {
-        self.downstream_peer.get().cloned()
+        self.downstream_peers
+            .read()
+            .expect("downstream_peers lock poisoned")
+            .last()
+            .cloned()
+    }
+
+    #[doc = "Return all registered downstream peers."]
+    pub fn downstream_peers(&self) -> Vec<rmcp::service::Peer<RoleServer>> {
+        self.downstream_peers
+            .read()
+            .expect("downstream_peers lock poisoned")
+            .clone()
     }
 
     #[doc = "Return the outbound OAuth registry if configured."]
@@ -265,6 +306,27 @@ impl Session {
         }
     }
 
+    pub(crate) async fn handle_upstream_error(&self, upstream_id: &str, error: &ProxyError) {
+        if let Some(challenge) = auth_challenge(error) {
+            let is_oauth = self
+                .config
+                .upstreams
+                .get(upstream_id)
+                .is_some_and(|config| config.auth == crate::config::OutboundAuthKind::Oauth);
+            if is_oauth {
+                self.remove_upstream(upstream_id).await;
+                self.invalidate_catalog();
+                if let Some(auth) = &self.auth {
+                    auth.record_auth_required(upstream_id, challenge).await;
+                }
+                return;
+            }
+        }
+        if let Some(auth) = &self.auth {
+            auth.record_error(upstream_id, error.to_string()).await;
+        }
+    }
+
     #[doc = "Connect all enabled upstreams configured with eager startup."]
     pub fn warm_up_eager(self: &Arc<Self>) {
         for (id, config) in &self.config.upstreams {
@@ -284,13 +346,28 @@ impl Session {
         self.reconnect_attempts.lock().await.remove(upstream_id);
         self.invalidate_catalog();
 
-        let connection = self.upstream(upstream_id).await?;
-        let tools = connection.list_all_tools().await?;
-        if let Some(auth) = &self.auth {
-            auth.record_ready(upstream_id, tools.len()).await;
+        let result: Result<()> = async {
+            let connection = self.upstream(upstream_id).await?;
+            let tools = connection.list_all_tools().await?;
+            debug!(upstream_id = %upstream_id, tools = tools.len(), "reconnected upstream");
+            if let Some(auth) = &self.auth {
+                auth.record_ready(upstream_id, tools.len()).await;
+            }
+            if let Err(error) = self.catalog().await {
+                warn!(
+                    upstream_id = %upstream_id,
+                    error = %error,
+                    "catalog rebuild after reconnect failed"
+                );
+            }
+            self.notify_all_lists_changed().await;
+            Ok(())
         }
-        self.notify_all_lists_changed().await;
-        Ok(())
+        .await;
+        if let Err(error) = &result {
+            warn!(upstream_id = %upstream_id, error = %error, "upstream reconnect failed");
+        }
+        result
     }
 
     #[doc = "Disconnect a single upstream and notify the downstream peer of catalog changes."]
@@ -300,9 +377,16 @@ impl Session {
         self.notify_all_lists_changed().await;
     }
 
+    #[doc = "Return the configured tool exposure mode."]
+    pub fn tool_mode(&self) -> crate::config::ToolMode {
+        self.config.proxy.tool_mode
+    }
+
     async fn notify_all_lists_changed(&self) {
-        if let Some(peer) = self.downstream_peer() {
-            let _ = peer.notify_tool_list_changed().await;
+        for peer in self.downstream_peers() {
+            if self.config.proxy.tool_mode == crate::config::ToolMode::Direct {
+                let _ = peer.notify_tool_list_changed().await;
+            }
             let _ = peer.notify_prompt_list_changed().await;
             let _ = peer.notify_resource_list_changed().await;
         }
@@ -331,8 +415,10 @@ impl Session {
                 *pending = 0;
                 value
             };
-            if let Some(peer) = session.downstream_peer() {
-                if flags & REFRESH_TOOLS != 0 {
+            for peer in session.downstream_peers() {
+                if flags & REFRESH_TOOLS != 0
+                    && session.config.proxy.tool_mode == crate::config::ToolMode::Direct
+                {
                     let _ = peer.notify_tool_list_changed().await;
                 }
                 if flags & REFRESH_PROMPTS != 0 {
@@ -362,12 +448,35 @@ impl Session {
         Ok(catalog)
     }
 
+    #[doc = "Return a catalog for discovery without connecting upstreams when a shared cache exists."]
+    pub async fn catalog_for_discovery(self: &Arc<Self>) -> Result<Arc<Catalog>> {
+        self.touch();
+        if let Some(catalog) = self.catalog.read().expect("catalog lock poisoned").clone() {
+            return Ok(catalog);
+        }
+        if let Some(fallback) = self.catalog_fallback.read().await.clone() {
+            return Ok(fallback);
+        }
+        self.catalog().await
+    }
+
+    async fn connect_lock(&self, upstream_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.connect_locks.lock().await;
+        locks
+            .entry(upstream_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     #[doc = "Return or establish a connection to the named upstream."]
     pub async fn upstream(
         self: &Arc<Self>,
         upstream_id: &str,
     ) -> Result<Arc<UpstreamConnection<SessionClientHandlerWithInfo>>> {
         self.touch();
+        let connect_lock = self.connect_lock(upstream_id).await;
+        let _connect_guard = connect_lock.lock().await;
+
         let existing_closed = {
             let map = self.upstreams.lock().await;
             match map.get(upstream_id) {
@@ -393,16 +502,25 @@ impl Session {
             });
         }
 
-        if existing_closed && config.restart == RestartPolicy::Never {
-            let mut map = self.upstreams.lock().await;
-            map.remove(upstream_id);
+        let closed_connection = if existing_closed {
+            self.upstreams.lock().await.remove(upstream_id)
+        } else {
+            None
+        };
+
+        if closed_connection.is_some() && config.restart == RestartPolicy::Never {
+            if let Some(connection) = closed_connection {
+                tokio::spawn(async move {
+                    connection.close().await;
+                });
+            }
             return Err(ProxyError::UpstreamUnavailable {
                 upstream: upstream_id.to_string(),
                 message: "upstream is closed and restart policy is never".to_string(),
             });
         }
 
-        if existing_closed {
+        if closed_connection.is_some() {
             let attempt = {
                 let mut attempts = self.reconnect_attempts.lock().await;
                 let entry = attempts.entry(upstream_id.to_string()).or_insert(0);
@@ -412,6 +530,11 @@ impl Session {
             };
             let backoff_ms = 250u64.saturating_mul(1u64 << attempt.min(4)).min(5000);
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            if let Some(connection) = closed_connection {
+                tokio::spawn(async move {
+                    connection.close().await;
+                });
+            }
         }
 
         let session = self.clone();
@@ -432,10 +555,7 @@ impl Session {
         let running = match tokio::time::timeout(startup, connect).await {
             Ok(Ok(running)) => running,
             Ok(Err(error)) => {
-                if let Some(auth) = &self.auth {
-                    auth.record_error(&upstream_id_owned, error.to_string())
-                        .await;
-                }
+                self.handle_upstream_error(&upstream_id_owned, &error).await;
                 return Err(error);
             }
             Err(_) => {
@@ -443,10 +563,7 @@ impl Session {
                     operation: format!("connect upstream `{upstream_id_owned}`"),
                     timeout_secs: startup.as_secs().max(1),
                 };
-                if let Some(auth) = &self.auth {
-                    auth.record_error(&upstream_id_owned, error.to_string())
-                        .await;
-                }
+                self.handle_upstream_error(&upstream_id_owned, &error).await;
                 return Err(error);
             }
         };
@@ -462,8 +579,15 @@ impl Session {
             &config,
         ));
 
-        let mut map = self.upstreams.lock().await;
-        map.insert(upstream_id_owned, connection.clone());
+        let replaced = {
+            let mut map = self.upstreams.lock().await;
+            map.insert(upstream_id_owned, connection.clone())
+        };
+        if let Some(old) = replaced {
+            tokio::spawn(async move {
+                old.close().await;
+            });
+        }
         Ok(connection)
     }
 
@@ -483,46 +607,88 @@ impl Session {
         for (id, config) in upstreams {
             let session = self.clone();
             joins.push(tokio::spawn(async move {
-                let connection = session.upstream(&id).await?;
-
-                let tools = if config.exposes(ExposeKind::Tools) {
-                    connection.list_all_tools().await?
-                } else {
-                    Vec::new()
-                };
-                let prompts = if config.exposes(ExposeKind::Prompts) {
-                    match connection.list_all_prompts().await {
-                        Ok(items) => items,
-                        Err(error) if is_method_not_found(&error) => Vec::new(),
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    Vec::new()
-                };
-                let resources = if config.exposes(ExposeKind::Resources) {
-                    match connection.list_all_resources().await {
-                        Ok(items) => items,
-                        Err(error) if is_method_not_found(&error) => Vec::new(),
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    Vec::new()
-                };
-                let resource_templates = if config.exposes(ExposeKind::Resources) {
-                    match connection.list_all_resource_templates().await {
-                        Ok(items) => items,
-                        Err(error) if is_method_not_found(&error) => Vec::new(),
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    Vec::new()
-                };
-
+                debug!(upstream_id = %id, "building upstream catalog");
                 if let Some(auth) = session.auth() {
-                    auth.record_ready(&id, tools.len()).await;
+                    let state = auth.runtime_state(&id, &config).await;
+                    if state.needs_auth && config.auth == crate::config::OutboundAuthKind::Oauth {
+                        session.remove_upstream(&id).await;
+                        return Err(ProxyError::UpstreamUnavailable {
+                            upstream: id.clone(),
+                            message: "authorization required".to_string(),
+                        });
+                    }
                 }
+                let result: Result<_> = async {
+                    let connection = session.upstream(&id).await?;
 
-                Ok::<_, ProxyError>((id, config, tools, prompts, resources, resource_templates))
+                    let tools = if config.exposes(ExposeKind::Tools) {
+                        connection.list_all_tools().await?
+                    } else {
+                        Vec::new()
+                    };
+                    let prompts = if config.exposes(ExposeKind::Prompts) {
+                        match connection.list_all_prompts().await {
+                            Ok(items) => items,
+                            Err(error) if is_method_not_found(&error) => Vec::new(),
+                            Err(error) => {
+                                warn!(upstream_id = %id, error = %error, "skipping prompt listing");
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let resources = if config.exposes(ExposeKind::Resources) {
+                        match connection.list_all_resources().await {
+                            Ok(items) => items,
+                            Err(error) if is_method_not_found(&error) => Vec::new(),
+                            Err(error) => {
+                                warn!(upstream_id = %id, error = %error, "skipping resource listing");
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let resource_templates = if config.exposes(ExposeKind::Resources) {
+                        match connection.list_all_resource_templates().await {
+                            Ok(items) => items,
+                            Err(error) if is_method_not_found(&error) => Vec::new(),
+                            Err(error) => {
+                                warn!(upstream_id = %id, error = %error, "skipping resource template listing");
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    debug!(
+                        upstream_id = %id,
+                        tools = tools.len(),
+                        prompts = prompts.len(),
+                        resources = resources.len(),
+                        resource_templates = resource_templates.len(),
+                        "upstream catalog items listed"
+                    );
+                    if let Some(auth) = session.auth() {
+                        auth.record_ready(&id, tools.len()).await;
+                    }
+
+                    Ok((config, tools, prompts, resources, resource_templates))
+                }
+                .await;
+
+                match result {
+                    Ok((config, tools, prompts, resources, resource_templates)) => {
+                        Ok((id, config, tools, prompts, resources, resource_templates))
+                    }
+                    Err(error) => {
+                        warn!(upstream_id = %id, error = %error, "skipping upstream catalog");
+                        session.handle_upstream_error(&id, &error).await;
+                        Err(error)
+                    }
+                }
             }));
         }
 
@@ -531,6 +697,7 @@ impl Session {
                 Ok(Ok((id, config, tools, prompts, resources, resource_templates))) => {
                     for tool in tools {
                         if let Err(error) = catalog.insert_tool(&id, &config, tool) {
+                            warn!(upstream_id = %id, error = %error, "skipping catalog tool");
                             if self.config.proxy.strict_catalog {
                                 return Err(error);
                             }
@@ -539,6 +706,7 @@ impl Session {
                     }
                     for prompt in prompts {
                         if let Err(error) = catalog.insert_prompt(&id, &config, prompt) {
+                            warn!(upstream_id = %id, error = %error, "skipping catalog prompt");
                             if self.config.proxy.strict_catalog {
                                 return Err(error);
                             }
@@ -547,6 +715,7 @@ impl Session {
                     }
                     for resource in resources {
                         if let Err(error) = catalog.insert_resource(&id, &config, resource) {
+                            warn!(upstream_id = %id, error = %error, "skipping catalog resource");
                             if self.config.proxy.strict_catalog {
                                 return Err(error);
                             }
@@ -556,6 +725,11 @@ impl Session {
                     for template in resource_templates {
                         if let Err(error) = catalog.insert_resource_template(&id, &config, template)
                         {
+                            warn!(
+                                upstream_id = %id,
+                                error = %error,
+                                "skipping catalog resource template"
+                            );
                             if self.config.proxy.strict_catalog {
                                 return Err(error);
                             }
@@ -567,10 +741,57 @@ impl Session {
                     if self.config.proxy.strict_catalog {
                         return Err(error);
                     }
-                    failures.push(error);
+                    let upstream_id = match &error {
+                        ProxyError::Upstream { upstream, .. }
+                        | ProxyError::UpstreamUnavailable { upstream, .. }
+                        | ProxyError::UnknownUpstream { name: upstream }
+                        | ProxyError::InvalidConfig { upstream, .. } => Some(upstream.clone()),
+                        _ => None,
+                    };
+                    let mut used_fallback = false;
+                    if let Some(upstream_id) = upstream_id {
+                        let is_oauth =
+                            self.config
+                                .upstreams
+                                .get(&upstream_id)
+                                .is_some_and(|config| {
+                                    config.auth == crate::config::OutboundAuthKind::Oauth
+                                });
+                        let needs_auth = if is_oauth {
+                            if let Some(auth) = &self.auth {
+                                auth.runtime_state(
+                                    &upstream_id,
+                                    self.config
+                                        .upstreams
+                                        .get(&upstream_id)
+                                        .expect("upstream config"),
+                                )
+                                .await
+                                .needs_auth
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !needs_auth {
+                            let fallback = self.catalog_fallback.read().await.clone();
+                            if let Some(fallback) = fallback
+                                && fallback.has_upstream(&upstream_id)
+                            {
+                                catalog.copy_upstream_from(&fallback, &upstream_id);
+                                warn!(upstream_id = %upstream_id, error = %error, "using cached catalog for upstream after listing failure");
+                                used_fallback = true;
+                            }
+                        }
+                    }
+                    if !used_fallback {
+                        failures.push(error);
+                    }
                 }
                 Err(error) => {
                     let error = ProxyError::Internal(format!("catalog task failed: {error}"));
+                    warn!(error = %error, "skipping failed catalog task");
                     if self.config.proxy.strict_catalog {
                         return Err(error);
                     }
@@ -579,7 +800,26 @@ impl Session {
             }
         }
 
-        let _ = failures;
+        debug!(
+            tools = catalog.tool_routes().count(),
+            prompts = catalog.prompt_routes().count(),
+            resources = catalog.resource_routes().count(),
+            resource_templates = catalog.resource_template_routes().count(),
+            skipped = failures.len(),
+            "catalog built"
+        );
+        let mut fallback = self.catalog_fallback.write().await;
+        let mut merged = fallback
+            .as_ref()
+            .map(|current| current.as_ref().clone())
+            .unwrap_or_default();
+        for upstream_id in self.config.upstreams.keys() {
+            if catalog.has_upstream(upstream_id) {
+                merged.remove_upstream(upstream_id);
+                merged.copy_upstream_from(&catalog, upstream_id);
+            }
+        }
+        *fallback = Some(Arc::new(merged));
         Ok(catalog)
     }
 
@@ -604,6 +844,45 @@ fn is_method_not_found(error: &ProxyError) -> bool {
             ..
         } => data.code == rmcp::model::ErrorCode(-32601),
         _ => false,
+    }
+}
+
+fn auth_challenge(error: &ProxyError) -> Option<Option<String>> {
+    match error {
+        ProxyError::Upstream { source, .. } if source.is_authorization_required() => {
+            Some(source.auth_challenge().map(str::to_string))
+        }
+        ProxyError::Upstream { source, .. } => {
+            if let Some(challenge) = source.auth_challenge() {
+                return Some(Some(challenge.to_string()));
+            }
+            let message = source.to_string().to_ascii_lowercase();
+            if message.contains("oauth authorization required")
+                || message.contains("token refresh not possible")
+                || message.contains("re-authorization required")
+                || message.contains("authorization required")
+                || message.contains("http 401")
+                || message.contains("http 403")
+            {
+                return Some(None);
+            }
+            None
+        }
+        ProxyError::UpstreamUnavailable { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("oauth authorization required")
+                || lower.contains("token refresh not possible")
+                || lower.contains("re-authorization required")
+                || lower.contains("authorization required")
+                || lower.contains("http 401")
+                || lower.contains("http 403")
+            {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 

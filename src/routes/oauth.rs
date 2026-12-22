@@ -49,10 +49,11 @@ pub async fn callback(State(state): State<ApiState>, RawQuery(raw_query): RawQue
                 && let Some(upstream_config) = state.config.upstreams.get(&upstream_id)
                 && upstream_config.enabled
             {
-                let probe = Session::with_auth(
+                let probe = Session::with_auth_and_catalog_fallback(
                     state.config.clone(),
                     tokio_util::sync::CancellationToken::new(),
                     state.auth.clone(),
+                    state.catalog_cache.clone(),
                 );
                 if let Ok(connection) = probe.upstream(&upstream_id).await {
                     if let Ok(tools) = connection.list_all_tools().await {

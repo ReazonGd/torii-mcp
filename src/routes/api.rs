@@ -13,10 +13,14 @@ use axum::{
 };
 use futures::stream::{self, Stream};
 use serde::Serialize;
+use tokio::sync::RwLock;
+use tracing::{debug, warn};
 
 use crate::auth::inbound::JwtValidator;
 use crate::auth::outbound::AuthRegistry;
-use crate::config::{Config, InboundAuthMode, OutboundAuthKind, redact_value};
+use crate::config::{Config, ExposeKind, InboundAuthMode, OutboundAuthKind, redact_value};
+use crate::mcp::catalog::Catalog;
+use crate::mcp::error::ProxyError;
 use crate::mcp::session::{Session, SessionRegistry};
 
 #[doc = "Shared state for API and OAuth routes."]
@@ -30,6 +34,8 @@ pub struct ApiState {
     pub auth: AuthRegistry,
     #[doc = "Active downstream proxy sessions."]
     pub sessions: SessionRegistry,
+    #[doc = "Catalog snapshot used by the management console."]
+    pub catalog_cache: Arc<RwLock<Option<Arc<Catalog>>>>,
 }
 
 #[doc = "Status response for the frontend console."]
@@ -239,6 +245,7 @@ pub async fn reconnect(State(state): State<ApiState>, Path(id): Path<String>) ->
             .into_response();
     }
 
+    let active_sessions = state.sessions.active_sessions();
     let errors = state.sessions.reconnect_upstream(&id).await;
     if !errors.is_empty() {
         return (
@@ -250,22 +257,90 @@ pub async fn reconnect(State(state): State<ApiState>, Path(id): Path<String>) ->
             .into_response();
     }
 
-    if state.sessions.active_sessions().is_empty() {
-        let probe = Session::with_auth(
+    if !active_sessions.is_empty() {
+        if let Some(snapshot) = active_sessions
+            .iter()
+            .find_map(|(_, session)| session.catalog_snapshot())
+        {
+            *state.catalog_cache.write().await = Some(snapshot);
+        }
+    } else {
+        let probe = Session::with_auth_and_catalog_fallback(
             state.config.clone(),
             tokio_util::sync::CancellationToken::new(),
             state.auth.clone(),
+            state.catalog_cache.clone(),
         );
-        let result = match probe.upstream(&id).await {
-            Ok(connection) => match connection.list_all_tools().await {
-                Ok(tools) => {
-                    state.auth.record_ready(&id, tools.len()).await;
-                    Ok(())
+        let result: Result<(), ProxyError> = async {
+            let connection = probe.upstream(&id).await?;
+            let tools = connection.list_all_tools().await?;
+            debug!(upstream_id = %id, tools = tools.len(), "probed upstream catalog");
+            state.auth.record_ready(&id, tools.len()).await;
+
+            let mut merged = {
+                let guard = state.catalog_cache.read().await;
+                guard
+                    .as_ref()
+                    .map(|current| current.as_ref().clone())
+                    .unwrap_or_default()
+            };
+            merged.remove_upstream(&id);
+
+            if config.exposes(ExposeKind::Tools) {
+                for tool in tools {
+                    if let Err(error) = merged.insert_tool(&id, config, tool) {
+                        warn!(upstream_id = %id, error = %error, "skipping catalog tool");
+                    }
                 }
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        };
+            }
+            if config.exposes(ExposeKind::Prompts)
+                && let Ok(prompts) = connection.list_all_prompts().await
+            {
+                for prompt in prompts {
+                    if let Err(error) = merged.insert_prompt(&id, config, prompt) {
+                        warn!(upstream_id = %id, error = %error, "skipping catalog prompt");
+                    }
+                }
+            }
+            if config.exposes(ExposeKind::Resources)
+                && let Ok(resources) = connection.list_all_resources().await
+            {
+                for resource in resources {
+                    if let Err(error) = merged.insert_resource(&id, config, resource) {
+                        warn!(upstream_id = %id, error = %error, "skipping catalog resource");
+                    }
+                }
+            }
+            if config.exposes(ExposeKind::Resources)
+                && let Ok(templates) = connection.list_all_resource_templates().await
+            {
+                for template in templates {
+                    if let Err(error) = merged.insert_resource_template(&id, config, template) {
+                        warn!(
+                            upstream_id = %id,
+                            error = %error,
+                            "skipping catalog resource template"
+                        );
+                    }
+                }
+            }
+
+            debug!(
+                upstream_id = %id,
+                tools = merged.tool_routes().count(),
+                prompts = merged.prompt_routes().count(),
+                resources = merged.resource_routes().count(),
+                resource_templates = merged.resource_template_routes().count(),
+                "console catalog cache updated"
+            );
+            *state.catalog_cache.write().await = Some(Arc::new(merged));
+            Ok(())
+        }
+        .await;
+        if let Err(error) = &result {
+            warn!(upstream_id = %id, error = %error, "upstream reconnect probe failed");
+            probe.handle_upstream_error(&id, error).await;
+        }
         probe.close().await;
         if let Err(error) = result {
             return (
@@ -283,6 +358,132 @@ pub async fn reconnect(State(state): State<ApiState>, Path(id): Path<String>) ->
         Json(build_upstream_status(&state, &id, config).await),
     )
         .into_response()
+}
+
+#[doc = "Catalog item for an exposed tool."]
+#[derive(Debug, Serialize)]
+pub struct CatalogToolItem {
+    pub exposed_name: String,
+    pub upstream_id: String,
+    pub original_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[doc = "Catalog item for an exposed prompt."]
+#[derive(Debug, Serialize)]
+pub struct CatalogPromptItem {
+    pub exposed_name: String,
+    pub upstream_id: String,
+    pub original_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[doc = "Catalog item for an exposed resource."]
+#[derive(Debug, Serialize)]
+pub struct CatalogResourceItem {
+    pub exposed_uri: String,
+    pub upstream_id: String,
+    pub original_uri: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[doc = "Catalog item for an exposed resource template."]
+#[derive(Debug, Serialize)]
+pub struct CatalogResourceTemplateItem {
+    pub exposed_uri_template: String,
+    pub upstream_id: String,
+    pub original_uri_template: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[doc = "Aggregated catalog snapshot for the console."]
+#[derive(Debug, Serialize)]
+pub struct CatalogResponse {
+    pub tools: Vec<CatalogToolItem>,
+    pub prompts: Vec<CatalogPromptItem>,
+    pub resources: Vec<CatalogResourceItem>,
+    pub resource_templates: Vec<CatalogResourceTemplateItem>,
+}
+
+#[doc = "Return the aggregated catalog from an active session or console cache."]
+pub async fn catalog(State(state): State<ApiState>) -> Json<CatalogResponse> {
+    let active_snapshot = state
+        .sessions
+        .active_sessions()
+        .into_iter()
+        .find_map(|(_, session)| session.catalog_snapshot());
+    let snapshot = match active_snapshot {
+        Some(catalog) => Some(catalog),
+        None => state.catalog_cache.read().await.clone(),
+    };
+
+    let Some(catalog) = snapshot else {
+        return Json(CatalogResponse {
+            tools: Vec::new(),
+            prompts: Vec::new(),
+            resources: Vec::new(),
+            resource_templates: Vec::new(),
+        });
+    };
+
+    let tools = catalog
+        .tool_routes()
+        .map(|route| CatalogToolItem {
+            exposed_name: route.tool.name.to_string(),
+            upstream_id: route.upstream_id.clone(),
+            original_name: route.original_name.clone(),
+            description: route
+                .tool
+                .description
+                .as_ref()
+                .map(|value| value.to_string()),
+        })
+        .collect();
+
+    let prompts = catalog
+        .prompt_routes()
+        .map(|route| CatalogPromptItem {
+            exposed_name: route.prompt.name.clone(),
+            upstream_id: route.upstream_id.clone(),
+            original_name: route.original_name.clone(),
+            description: route.prompt.description.clone(),
+        })
+        .collect();
+
+    let resources = catalog
+        .resource_routes()
+        .map(|route| CatalogResourceItem {
+            exposed_uri: route.resource.uri.clone(),
+            upstream_id: route.upstream_id.clone(),
+            original_uri: route.original_uri.clone(),
+            name: route.resource.name.clone(),
+            description: route.resource.description.clone(),
+        })
+        .collect();
+
+    let resource_templates = catalog
+        .resource_template_routes()
+        .map(|route| CatalogResourceTemplateItem {
+            exposed_uri_template: route.template.uri_template.clone(),
+            upstream_id: route.upstream_id.clone(),
+            original_uri_template: route.original_uri_template.clone(),
+            name: route.template.name.clone(),
+            description: route.template.description.clone(),
+        })
+        .collect();
+
+    Json(CatalogResponse {
+        tools,
+        prompts,
+        resources,
+        resource_templates,
+    })
 }
 
 #[doc = "Return the effective redacted configuration."]

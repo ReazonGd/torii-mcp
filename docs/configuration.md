@@ -138,10 +138,23 @@ clock_skew_secs = 30
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `isolation` | `"session"` | `"session"` | Downstream session isolation mode. |
+| `isolation` | `"session" \| "shared"` | `"session"` | `"session"` isolates upstream connections per downstream session; `"shared"` reuses one upstream pool across all clients. |
+| `tool_mode` | `"direct" \| "meta"` | `"direct"` | `"direct"` exposes all namespaced upstream tools; `"meta"` exposes `torii_search_tools`, `torii_describe_tool`, and `torii_call_tool`. |
 | `list_refresh_debounce_ms` | integer | `250` | Debounce for upstream list-change refresh/notifications. |
 | `session_idle_timeout_secs` | integer | `0` | Idle session timeout. `0` disables idle reaping. |
 | `strict_catalog` | bool | `false` | When `true`, catalog build fails on upstream errors; when `false`, unavailable upstreams can be skipped with warnings. |
+
+## Logging
+
+Logs are written to stderr because stdout is reserved for MCP stdio traffic. The `RUST_LOG` environment variable controls the filter, and `.env` values are loaded before logging starts. Without `RUST_LOG`, the level is `info`.
+
+The library log target is `toriilib`; the binary target is `torii-mcp`. Use targeted filters to inspect catalog diagnostics:
+
+```bash
+RUST_LOG=toriilib=debug,rmcp=debug torii-mcp --config /path/to/torii.toml
+```
+
+`debug` logs show per-upstream tool/prompt/resource counts, reconnect probes, and catalog build results. `warn` logs identify upstreams skipped because listing failed, or items rejected because of a name-too-long error or a collision. With `proxy.strict_catalog = true`, those failures fail the catalog request instead of being skipped.
 
 ## Upsteam `[upstreams.<id>]`
 
@@ -186,6 +199,7 @@ Used when `auth = "oauth"`.
 | `redirect_uri` | string or omitted | omitted | Redirect URI for OAuth callback. |
 | `application_type` | string or omitted | omitted | Client application type for dynamic registration. |
 | `resource` | string or omitted | omitted | Resource indicator for authorization request. |
+| `extra_auth_params` | table of string key/value | `{}` | Additional query parameters appended to the authorization URL (for example Google `access_type = "offline"` and `prompt = "consent"`). |
 
 ## example
 

@@ -26,8 +26,50 @@
 		message: string;
 	};
 
+	type CatalogTool = {
+		exposed_name: string;
+		upstream_id: string;
+		original_name: string;
+		description?: string | null;
+	};
+
+	type CatalogPrompt = {
+		exposed_name: string;
+		upstream_id: string;
+		original_name: string;
+		description?: string | null;
+	};
+
+	type CatalogResource = {
+		exposed_uri: string;
+		upstream_id: string;
+		original_uri: string;
+		name: string;
+		description?: string | null;
+	};
+
+	type CatalogResourceTemplate = {
+		exposed_uri_template: string;
+		upstream_id: string;
+		original_uri_template: string;
+		name: string;
+		description?: string | null;
+	};
+
+	type Catalog = {
+		tools: CatalogTool[];
+		prompts: CatalogPrompt[];
+		resources: CatalogResource[];
+		resource_templates: CatalogResourceTemplate[];
+	};
+
+	type CatalogTab = 'tools' | 'prompts' | 'resources' | 'templates';
+
 	let status = $state<Status | null>(null);
 	let upstreams = $state<UpstreamStatus[]>([]);
+	let catalog = $state<Catalog | null>(null);
+	let catalogTab = $state<CatalogTab>('tools');
+	let catalogQuery = $state('');
 	let configToml = $state<string | null>(null);
 	let showConfig = $state(false);
 	let events = $state<{ time: string; kind: string; message: string }[]>([]);
@@ -36,6 +78,49 @@
 	let bearerInput = $state('');
 	let bearerToken = $state('');
 	let busyUpstream = $state<string | null>(null);
+	let loadingCount = $state(0);
+	let loading = $derived(loadingCount > 0);
+	let loadInFlight = false;
+	let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function normalizeCatalogText(value: string | null | undefined): string {
+		return (value ?? '').toLowerCase().replace(/[\s_]+/g, '-');
+	}
+
+	function matchesQuery(...values: Array<string | null | undefined>): boolean {
+		const query = normalizeCatalogText(catalogQuery.trim());
+		if (!query) {
+			return true;
+		}
+		return values.some((value) => normalizeCatalogText(value).includes(query));
+	}
+
+	const filteredTools = $derived(
+		(catalog?.tools ?? []).filter((item) =>
+			matchesQuery(item.exposed_name, item.original_name, item.upstream_id, item.description)
+		)
+	);
+	const filteredPrompts = $derived(
+		(catalog?.prompts ?? []).filter((item) =>
+			matchesQuery(item.exposed_name, item.original_name, item.upstream_id, item.description)
+		)
+	);
+	const filteredResources = $derived(
+		(catalog?.resources ?? []).filter((item) =>
+			matchesQuery(item.exposed_uri, item.original_uri, item.name, item.upstream_id, item.description)
+		)
+	);
+	const filteredTemplates = $derived(
+		(catalog?.resource_templates ?? []).filter((item) =>
+			matchesQuery(
+				item.exposed_uri_template,
+				item.original_uri_template,
+				item.name,
+				item.upstream_id,
+				item.description
+			)
+		)
+	);
 
 	function pushLog(kind: string, message: string) {
 		const time = new Date().toLocaleTimeString();
@@ -63,11 +148,17 @@
 		return response;
 	}
 
-	async function loadAll() {
+	async function loadAll(force = false) {
+		if (loadInFlight && !force) {
+			return;
+		}
+		loadInFlight = true;
+		loadingCount += 1;
 		try {
-			const [statusRes, upstreamsRes] = await Promise.all([
+			const [statusRes, upstreamsRes, catalogRes] = await Promise.all([
 				apiFetch('/api/status'),
-				apiFetch('/api/upstreams')
+				apiFetch('/api/upstreams'),
+				apiFetch('/api/catalog')
 			]);
 			if (!statusRes.ok) {
 				throw new Error(`Status request failed: ${statusRes.status}`);
@@ -75,12 +166,29 @@
 			if (!upstreamsRes.ok) {
 				throw new Error(`Upstreams request failed: ${upstreamsRes.status}`);
 			}
+			if (!catalogRes.ok) {
+				throw new Error(`Catalog request failed: ${catalogRes.status}`);
+			}
 			status = await statusRes.json();
 			upstreams = await upstreamsRes.json();
+			catalog = await catalogRes.json();
 			error = null;
 		} catch (value) {
 			error = value instanceof Error ? value.message : String(value);
+		} finally {
+			loadingCount -= 1;
+			loadInFlight = false;
 		}
+	}
+
+	function scheduleReload() {
+		if (reloadTimer) {
+			clearTimeout(reloadTimer);
+		}
+		reloadTimer = setTimeout(() => {
+			reloadTimer = null;
+			void loadAll();
+		}, 500);
 	}
 
 	async function toggleConfig() {
@@ -139,7 +247,7 @@
 				throw new Error(body.error ?? `Logout failed: ${res.status}`);
 			}
 			pushLog('oauth_cleared', `Cleared credentials for ${id}`);
-			await loadAll();
+			await loadAll(true);
 		} catch (value) {
 			error = value instanceof Error ? value.message : String(value);
 		} finally {
@@ -159,10 +267,10 @@
 				throw new Error(body.error ?? `Reconnect failed: ${res.status}`);
 			}
 			pushLog('reconnect', `Reconnected ${id}`);
-			await loadAll();
+			await loadAll(true);
 		} catch (value) {
 			error = value instanceof Error ? value.message : String(value);
-			await loadAll();
+			await loadAll(true);
 		} finally {
 			busyUpstream = null;
 		}
@@ -178,7 +286,7 @@
 				sessionStorage.removeItem('torii_token');
 			}
 		}
-		void loadAll();
+		void loadAll(true);
 	}
 
 	function statusBadgeClass(state: UpstreamStatus): string {
@@ -219,7 +327,7 @@
 						? `OAuth completed for ${event.data.upstream}`
 						: 'OAuth flow failed'
 				);
-				void loadAll();
+				void loadAll(true);
 			}
 		};
 		window.addEventListener('message', onMessage);
@@ -231,7 +339,14 @@
 				try {
 					const parsed = JSON.parse(event.data) as ProxyEvent;
 					pushLog(parsed.kind, parsed.message);
-					void loadAll();
+					if (
+						parsed.kind === 'upstream_ready' ||
+						parsed.kind === 'upstream_error' ||
+						parsed.kind === 'upstream_needs_auth' ||
+						parsed.kind.startsWith('oauth')
+					) {
+						scheduleReload();
+					}
 				} catch {
 					return;
 				}
@@ -240,6 +355,10 @@
 
 		return () => {
 			window.removeEventListener('message', onMessage);
+			if (reloadTimer) {
+				clearTimeout(reloadTimer);
+				reloadTimer = null;
+			}
 			source?.close();
 		};
 	});
@@ -265,6 +384,12 @@
 							auth: {status.auth_mode}
 						</span>
 					{/if}
+					{#if loading}
+						<span class="inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-700 ring-1 ring-sky-200">
+							<span class="h-2.5 w-2.5 animate-spin rounded-full border-2 border-sky-300 border-t-sky-700"></span>
+							Loading…
+						</span>
+					{/if}
 				</div>
 				<p class="mt-1 text-sm text-slate-600">
 					OAuth and status console. Configuration is managed in TOML files on disk.
@@ -281,10 +406,16 @@
 				</button>
 				<button
 					type="button"
-					onclick={() => void loadAll()}
-					class="rounded-md bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+					onclick={() => void loadAll(true)}
+					disabled={loading}
+					class="inline-flex items-center gap-2 rounded-md bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
 				>
-					Refresh
+					{#if loading}
+						<span class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
+						Refreshing…
+					{:else}
+						Refresh
+					{/if}
 				</button>
 			</div>
 		</header>
@@ -418,6 +549,138 @@
 						</div>
 					{/each}
 				</div>
+			{/if}
+		</section>
+
+		<section class="rounded-lg border border-slate-200 bg-white shadow-xs">
+			<div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
+				<div>
+					<h2 class="text-base font-semibold text-slate-900">Catalog</h2>
+					<p class="text-xs text-slate-500">Aggregated from an active session snapshot.</p>
+				</div>
+				<input
+					bind:value={catalogQuery}
+					placeholder="Filter tools, prompts, resources..."
+					class="w-full max-w-xs rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400"
+				/>
+			</div>
+			<div class="flex flex-wrap gap-2 border-b border-slate-200 px-4 py-3 text-xs">
+				<button
+					type="button"
+					onclick={() => (catalogTab = 'tools')}
+					class={`rounded-md px-3 py-1.5 font-medium ${catalogTab === 'tools' ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+				>
+					Tools ({filteredTools.length})
+				</button>
+				<button
+					type="button"
+					onclick={() => (catalogTab = 'prompts')}
+					class={`rounded-md px-3 py-1.5 font-medium ${catalogTab === 'prompts' ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+				>
+					Prompts ({filteredPrompts.length})
+				</button>
+				<button
+					type="button"
+					onclick={() => (catalogTab = 'resources')}
+					class={`rounded-md px-3 py-1.5 font-medium ${catalogTab === 'resources' ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+				>
+					Resources ({filteredResources.length})
+				</button>
+				<button
+					type="button"
+					onclick={() => (catalogTab = 'templates')}
+					class={`rounded-md px-3 py-1.5 font-medium ${catalogTab === 'templates' ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
+				>
+					Templates ({filteredTemplates.length})
+				</button>
+			</div>
+
+			{#if !catalog}
+				<p class="px-4 py-5 text-sm text-slate-500">Loading catalog...</p>
+			{:else if catalogTab === 'tools'}
+				{#if filteredTools.length === 0}
+					<p class="px-4 py-5 text-sm text-slate-500">No tools loaded (open an MCP session or connect an upstream first).</p>
+				{:else}
+					<ul class="max-h-96 divide-y divide-slate-100 overflow-auto">
+						{#each filteredTools as item (item.exposed_name)}
+							<li class="px-4 py-3">
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="font-mono text-sm font-semibold text-slate-900">{item.exposed_name}</span>
+									<span class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{item.upstream_id}</span>
+									{#if item.original_name !== item.exposed_name}
+										<span class="text-xs text-slate-400">← {item.original_name}</span>
+									{/if}
+								</div>
+								{#if item.description}
+									<p class="mt-1 text-xs text-slate-600">{item.description}</p>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			{:else if catalogTab === 'prompts'}
+				{#if filteredPrompts.length === 0}
+					<p class="px-4 py-5 text-sm text-slate-500">No prompts loaded.</p>
+				{:else}
+					<ul class="max-h-96 divide-y divide-slate-100 overflow-auto">
+						{#each filteredPrompts as item (item.exposed_name)}
+							<li class="px-4 py-3">
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="font-mono text-sm font-semibold text-slate-900">{item.exposed_name}</span>
+									<span class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{item.upstream_id}</span>
+									{#if item.original_name !== item.exposed_name}
+										<span class="text-xs text-slate-400">← {item.original_name}</span>
+									{/if}
+								</div>
+								{#if item.description}
+									<p class="mt-1 text-xs text-slate-600">{item.description}</p>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			{:else if catalogTab === 'resources'}
+				{#if filteredResources.length === 0}
+					<p class="px-4 py-5 text-sm text-slate-500">No resources loaded.</p>
+				{:else}
+					<ul class="max-h-96 divide-y divide-slate-100 overflow-auto">
+						{#each filteredResources as item (item.exposed_uri)}
+							<li class="px-4 py-3">
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="font-mono text-sm font-semibold text-slate-900">{item.name}</span>
+									<span class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{item.upstream_id}</span>
+								</div>
+								<p class="mt-1 break-all font-mono text-xs text-slate-500">{item.exposed_uri}</p>
+								{#if item.original_uri !== item.exposed_uri}
+									<p class="mt-1 break-all text-xs text-slate-400">← {item.original_uri}</p>
+								{/if}
+								{#if item.description}
+									<p class="mt-1 text-xs text-slate-600">{item.description}</p>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			{:else if filteredTemplates.length === 0}
+				<p class="px-4 py-5 text-sm text-slate-500">No resource templates loaded.</p>
+			{:else}
+				<ul class="max-h-96 divide-y divide-slate-100 overflow-auto">
+					{#each filteredTemplates as item (item.exposed_uri_template)}
+						<li class="px-4 py-3">
+							<div class="flex flex-wrap items-center gap-2">
+								<span class="font-mono text-sm font-semibold text-slate-900">{item.name}</span>
+								<span class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{item.upstream_id}</span>
+							</div>
+							<p class="mt-1 break-all font-mono text-xs text-slate-500">{item.exposed_uri_template}</p>
+							{#if item.original_uri_template !== item.exposed_uri_template}
+								<p class="mt-1 break-all text-xs text-slate-400">← {item.original_uri_template}</p>
+							{/if}
+							{#if item.description}
+								<p class="mt-1 text-xs text-slate-600">{item.description}</p>
+							{/if}
+						</li>
+					{/each}
+				</ul>
 			{/if}
 		</section>
 
