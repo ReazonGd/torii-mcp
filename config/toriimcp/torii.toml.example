@@ -33,6 +33,7 @@ mode = "none"
 
 [proxy]
 isolation = "session"
+tool_mode = "direct"
 list_refresh_debounce_ms = 250
 session_idle_timeout_secs = 0
 strict_catalog = false

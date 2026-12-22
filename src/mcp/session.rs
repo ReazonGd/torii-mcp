@@ -157,6 +157,7 @@ pub struct Session {
     last_activity: std::sync::Mutex<Instant>,
     refresh_pending: Mutex<u8>,
     refresh_scheduled: AtomicBool,
+    catalog_fallback: Arc<tokio::sync::RwLock<Option<Arc<Catalog>>>>,
 }
 
 impl Session {
@@ -177,6 +178,7 @@ impl Session {
             last_activity: std::sync::Mutex::new(Instant::now()),
             refresh_pending: Mutex::new(0),
             refresh_scheduled: AtomicBool::new(false),
+            catalog_fallback: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
 
@@ -185,6 +187,21 @@ impl Session {
         config: Arc<Config>,
         shutdown: CancellationToken,
         auth: AuthRegistry,
+    ) -> Arc<Self> {
+        Self::with_auth_and_catalog_fallback(
+            config,
+            shutdown,
+            auth,
+            Arc::new(tokio::sync::RwLock::new(None)),
+        )
+    }
+
+    #[doc = "Create a new session state with an outbound OAuth registry and a shared catalog fallback."]
+    pub fn with_auth_and_catalog_fallback(
+        config: Arc<Config>,
+        shutdown: CancellationToken,
+        auth: AuthRegistry,
+        catalog_fallback: Arc<tokio::sync::RwLock<Option<Arc<Catalog>>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             server_name: config.torii.name.clone(),
@@ -201,6 +218,7 @@ impl Session {
             last_activity: std::sync::Mutex::new(Instant::now()),
             refresh_pending: Mutex::new(0),
             refresh_scheduled: AtomicBool::new(false),
+            catalog_fallback,
         })
     }
 
@@ -340,9 +358,16 @@ impl Session {
         self.notify_all_lists_changed().await;
     }
 
+    #[doc = "Return the configured tool exposure mode."]
+    pub fn tool_mode(&self) -> crate::config::ToolMode {
+        self.config.proxy.tool_mode
+    }
+
     async fn notify_all_lists_changed(&self) {
         if let Some(peer) = self.downstream_peer() {
-            let _ = peer.notify_tool_list_changed().await;
+            if self.config.proxy.tool_mode == crate::config::ToolMode::Direct {
+                let _ = peer.notify_tool_list_changed().await;
+            }
             let _ = peer.notify_prompt_list_changed().await;
             let _ = peer.notify_resource_list_changed().await;
         }
@@ -372,7 +397,9 @@ impl Session {
                 value
             };
             if let Some(peer) = session.downstream_peer() {
-                if flags & REFRESH_TOOLS != 0 {
+                if flags & REFRESH_TOOLS != 0
+                    && session.config.proxy.tool_mode == crate::config::ToolMode::Direct
+                {
                     let _ = peer.notify_tool_list_changed().await;
                 }
                 if flags & REFRESH_PROMPTS != 0 {
@@ -400,6 +427,18 @@ impl Session {
         let catalog = Arc::new(self.build_catalog().await?);
         *self.catalog.write().expect("catalog lock poisoned") = Some(catalog.clone());
         Ok(catalog)
+    }
+
+    #[doc = "Return a catalog for discovery without connecting upstreams when a shared cache exists."]
+    pub async fn catalog_for_discovery(self: &Arc<Self>) -> Result<Arc<Catalog>> {
+        self.touch();
+        if let Some(catalog) = self.catalog.read().expect("catalog lock poisoned").clone() {
+            return Ok(catalog);
+        }
+        if let Some(fallback) = self.catalog_fallback.read().await.clone() {
+            return Ok(fallback);
+        }
+        self.catalog().await
     }
 
     async fn connect_lock(&self, upstream_id: &str) -> Arc<Mutex<()>> {
@@ -572,7 +611,10 @@ impl Session {
                         match connection.list_all_prompts().await {
                             Ok(items) => items,
                             Err(error) if is_method_not_found(&error) => Vec::new(),
-                            Err(error) => return Err(error),
+                            Err(error) => {
+                                warn!(upstream_id = %id, error = %error, "skipping prompt listing");
+                                Vec::new()
+                            }
                         }
                     } else {
                         Vec::new()
@@ -581,7 +623,10 @@ impl Session {
                         match connection.list_all_resources().await {
                             Ok(items) => items,
                             Err(error) if is_method_not_found(&error) => Vec::new(),
-                            Err(error) => return Err(error),
+                            Err(error) => {
+                                warn!(upstream_id = %id, error = %error, "skipping resource listing");
+                                Vec::new()
+                            }
                         }
                     } else {
                         Vec::new()
@@ -590,7 +635,10 @@ impl Session {
                         match connection.list_all_resource_templates().await {
                             Ok(items) => items,
                             Err(error) if is_method_not_found(&error) => Vec::new(),
-                            Err(error) => return Err(error),
+                            Err(error) => {
+                                warn!(upstream_id = %id, error = %error, "skipping resource template listing");
+                                Vec::new()
+                            }
                         }
                     } else {
                         Vec::new()
@@ -674,7 +722,53 @@ impl Session {
                     if self.config.proxy.strict_catalog {
                         return Err(error);
                     }
-                    failures.push(error);
+                    let upstream_id = match &error {
+                        ProxyError::Upstream { upstream, .. }
+                        | ProxyError::UpstreamUnavailable { upstream, .. }
+                        | ProxyError::UnknownUpstream { name: upstream }
+                        | ProxyError::InvalidConfig { upstream, .. } => Some(upstream.clone()),
+                        _ => None,
+                    };
+                    let mut used_fallback = false;
+                    if let Some(upstream_id) = upstream_id {
+                        let is_oauth =
+                            self.config
+                                .upstreams
+                                .get(&upstream_id)
+                                .is_some_and(|config| {
+                                    config.auth == crate::config::OutboundAuthKind::Oauth
+                                });
+                        let needs_auth = if is_oauth {
+                            if let Some(auth) = &self.auth {
+                                auth.runtime_state(
+                                    &upstream_id,
+                                    self.config
+                                        .upstreams
+                                        .get(&upstream_id)
+                                        .expect("upstream config"),
+                                )
+                                .await
+                                .needs_auth
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !needs_auth {
+                            let fallback = self.catalog_fallback.read().await.clone();
+                            if let Some(fallback) = fallback
+                                && fallback.has_upstream(&upstream_id)
+                            {
+                                catalog.copy_upstream_from(&fallback, &upstream_id);
+                                warn!(upstream_id = %upstream_id, error = %error, "using cached catalog for upstream after listing failure");
+                                used_fallback = true;
+                            }
+                        }
+                    }
+                    if !used_fallback {
+                        failures.push(error);
+                    }
                 }
                 Err(error) => {
                     let error = ProxyError::Internal(format!("catalog task failed: {error}"));
@@ -695,6 +789,18 @@ impl Session {
             skipped = failures.len(),
             "catalog built"
         );
+        let mut fallback = self.catalog_fallback.write().await;
+        let mut merged = fallback
+            .as_ref()
+            .map(|current| current.as_ref().clone())
+            .unwrap_or_default();
+        for upstream_id in self.config.upstreams.keys() {
+            if catalog.has_upstream(upstream_id) {
+                merged.remove_upstream(upstream_id);
+                merged.copy_upstream_from(&catalog, upstream_id);
+            }
+        }
+        *fallback = Some(Arc::new(merged));
         Ok(catalog)
     }
 

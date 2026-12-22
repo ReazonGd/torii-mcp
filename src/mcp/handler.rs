@@ -12,7 +12,10 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 
+use crate::config::ToolMode;
+
 use super::error::ProxyError;
+use super::meta;
 use super::session::Session;
 
 #[doc = "Downstream MCP server handler backed by a proxy session."]
@@ -34,71 +37,42 @@ impl ToriiHandler {
     }
 
     fn server_info(&self) -> InitializeResult {
-        let mut info = InitializeResult::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_tool_list_changed()
-                .enable_prompts()
-                .enable_prompts_list_changed()
-                .enable_resources()
-                .enable_resources_list_changed()
-                .enable_completions()
-                .build(),
-        )
-        .with_server_info(Implementation::new(
-            self.server_name.clone(),
-            env!("CARGO_PKG_VERSION").to_string(),
-        ))
-        .with_protocol_version(ProtocolVersion::V_2025_11_25);
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_prompts()
+            .enable_prompts_list_changed()
+            .enable_resources()
+            .enable_resources_list_changed()
+            .enable_completions();
+        if self.session.tool_mode() == ToolMode::Direct {
+            capabilities = capabilities.enable_tool_list_changed();
+        }
+        let mut info = InitializeResult::new(capabilities.build())
+            .with_server_info(Implementation::new(
+                self.server_name.clone(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ))
+            .with_protocol_version(ProtocolVersion::V_2025_11_25);
 
         if let Some(instructions) = &self.instructions {
             info = info.with_instructions(instructions.clone());
         }
         info
     }
-}
 
-impl ServerHandler for ToriiHandler {
-    fn get_info(&self) -> InitializeResult {
-        self.server_info()
-    }
-
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
-    }
-
-    async fn initialize(
-        &self,
-        request: InitializeRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> std::result::Result<InitializeResult, McpError> {
-        context.peer.set_peer_info(request.clone());
-        self.session.set_downstream_info(request.clone());
-        self.session.set_downstream_peer(context.peer.clone());
-        self.negotiate_initialize(&request)
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> std::result::Result<ListToolsResult, McpError> {
-        self.session.touch();
-        let catalog = self.session.catalog().await.map_err(ProxyError::into_mcp)?;
-        Ok(ListToolsResult::with_all_items(catalog.list_tools()))
-    }
-
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        let catalog = self.session.catalog_snapshot()?;
-        catalog.get_tool(name).map(|route| route.tool.clone())
-    }
-
-    async fn call_tool(
+    async fn forward_tool_call(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        context: &RequestContext<RoleServer>,
     ) -> std::result::Result<rmcp::model::CallToolResponse, McpError> {
-        let catalog = self.session.catalog().await.map_err(ProxyError::into_mcp)?;
+        let catalog = match self.session.tool_mode() {
+            ToolMode::Direct => self.session.catalog().await.map_err(ProxyError::into_mcp)?,
+            ToolMode::Meta => self
+                .session
+                .catalog_for_discovery()
+                .await
+                .map_err(ProxyError::into_mcp)?,
+        };
         let exposed_name = request.name.to_string();
         let route = catalog.get_tool(&exposed_name).ok_or_else(|| {
             ProxyError::UnknownTool {
@@ -151,6 +125,112 @@ impl ServerHandler for ToriiHandler {
             "tool call retry exhausted".to_string(),
             None,
         ))
+    }
+}
+
+impl ServerHandler for ToriiHandler {
+    fn get_info(&self) -> InitializeResult {
+        self.server_info()
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        self.session.set_downstream_info(request.clone());
+        self.session.set_downstream_peer(context.peer.clone());
+        self.negotiate_initialize(&request)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, McpError> {
+        self.session.touch();
+        match self.session.tool_mode() {
+            ToolMode::Direct => {
+                let catalog = self.session.catalog().await.map_err(ProxyError::into_mcp)?;
+                Ok(ListToolsResult::with_all_items(catalog.list_tools()))
+            }
+            ToolMode::Meta => Ok(ListToolsResult::with_all_items(meta::list_meta_tools())),
+        }
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        match self.session.tool_mode() {
+            ToolMode::Direct => {
+                let catalog = self.session.catalog_snapshot()?;
+                catalog.get_tool(name).map(|route| route.tool.clone())
+            }
+            ToolMode::Meta => meta::get_meta_tool(name),
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::CallToolResponse, McpError> {
+        self.session.touch();
+        match self.session.tool_mode() {
+            ToolMode::Direct => self.forward_tool_call(request, &context).await,
+            ToolMode::Meta => {
+                let tool_name = request.name.as_ref();
+                match tool_name {
+                    meta::SEARCH_TOOLS_NAME => {
+                        let catalog = self
+                            .session
+                            .catalog_for_discovery()
+                            .await
+                            .map_err(ProxyError::into_mcp)?;
+                        meta::execute_search_tools(&catalog, request.arguments.as_ref())
+                            .map(Into::into)
+                    }
+                    meta::DESCRIBE_TOOL_NAME => {
+                        let catalog = self
+                            .session
+                            .catalog_for_discovery()
+                            .await
+                            .map_err(ProxyError::into_mcp)?;
+                        meta::execute_describe_tool(&catalog, request.arguments.as_ref())
+                            .map(Into::into)
+                    }
+                    meta::CALL_READ_TOOL_NAME => {
+                        let (target_name, target_args) =
+                            meta::parse_call_tool_args(request.arguments.as_ref())?;
+                        let catalog = self
+                            .session
+                            .catalog_for_discovery()
+                            .await
+                            .map_err(ProxyError::into_mcp)?;
+                        meta::validate_read_only_target(&catalog, &target_name)?;
+                        let mut target_request = CallToolRequestParams::new(target_name);
+                        target_request.arguments = target_args;
+                        target_request.meta = request.meta;
+                        self.forward_tool_call(target_request, &context).await
+                    }
+                    meta::CALL_TOOL_NAME => {
+                        let (target_name, target_args) =
+                            meta::parse_call_tool_args(request.arguments.as_ref())?;
+                        let mut target_request = CallToolRequestParams::new(target_name);
+                        target_request.arguments = target_args;
+                        target_request.meta = request.meta;
+                        self.forward_tool_call(target_request, &context).await
+                    }
+                    _ => Err(ProxyError::UnknownTool {
+                        name: tool_name.to_string(),
+                    }
+                    .into_mcp()),
+                }
+            }
+        }
     }
 
     async fn list_prompts(

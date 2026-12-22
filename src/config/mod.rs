@@ -47,12 +47,25 @@ pub enum IsolationMode {
     Session,
 }
 
+#[doc = "Strategy for exposing upstream tools to downstream clients."]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolMode {
+    #[doc = "Expose every namespaced upstream tool directly in tools/list."]
+    #[default]
+    Direct,
+    #[doc = "Expose a fixed set of meta-tools for discovery and dispatch."]
+    Meta,
+}
+
 #[doc = "Global proxy behavior."]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProxyConfig {
     #[doc = "Isolation strategy for upstream connections."]
     pub isolation: IsolationMode,
+    #[doc = "Strategy for exposing upstream tools to downstream clients."]
+    pub tool_mode: ToolMode,
     #[doc = "Debounce interval for upstream list-changed notifications."]
     pub list_refresh_debounce_ms: u64,
     #[doc = "Idle session timeout in seconds; zero disables reaping."]
@@ -65,6 +78,7 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             isolation: IsolationMode::Session,
+            tool_mode: ToolMode::Direct,
             list_refresh_debounce_ms: 250,
             session_idle_timeout_secs: 0,
             strict_catalog: false,

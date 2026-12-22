@@ -78,6 +78,47 @@ impl Catalog {
             .collect()
     }
 
+    #[doc = "Search exposed tools by query and optional upstream identifier."]
+    pub fn search_tools(
+        &self,
+        query: Option<&str>,
+        upstream: Option<&str>,
+        limit: usize,
+    ) -> Vec<(&str, &ToolRoute)> {
+        let needle = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let upstream_filter = upstream.map(str::trim).filter(|u| !u.is_empty());
+
+        self.tools
+            .iter()
+            .filter(|(exposed, route)| {
+                if let Some(target_upstream) = upstream_filter
+                    && route.upstream_id != target_upstream
+                {
+                    return false;
+                }
+                let Some(ref q) = needle else {
+                    return true;
+                };
+                if exposed.to_lowercase().contains(q)
+                    || route.original_name.to_lowercase().contains(q)
+                    || route.upstream_id.to_lowercase().contains(q)
+                {
+                    return true;
+                }
+                route
+                    .tool
+                    .description
+                    .as_deref()
+                    .is_some_and(|desc| desc.to_lowercase().contains(q))
+            })
+            .take(limit)
+            .map(|(exposed, route)| (exposed.as_str(), route))
+            .collect()
+    }
+
     #[doc = "Return a tool route by exposed name."]
     pub fn get_tool(&self, name: &str) -> Option<&ToolRoute> {
         self.tools.get(name)
@@ -168,6 +209,55 @@ impl Catalog {
         self.resource_templates
             .retain(|_, route| route.upstream_id != upstream_id);
         self.upstream_tool_counts.remove(upstream_id);
+    }
+
+    #[doc = "Return whether the catalog contains any route for an upstream."]
+    pub fn has_upstream(&self, upstream_id: &str) -> bool {
+        self.upstream_tool_counts.contains_key(upstream_id)
+            || self
+                .tools
+                .values()
+                .any(|route| route.upstream_id == upstream_id)
+            || self
+                .prompts
+                .values()
+                .any(|route| route.upstream_id == upstream_id)
+            || self
+                .resources
+                .values()
+                .any(|route| route.upstream_id == upstream_id)
+            || self
+                .resource_templates
+                .values()
+                .any(|route| route.upstream_id == upstream_id)
+    }
+
+    #[doc = "Clone routes owned by an upstream into another catalog."]
+    pub fn copy_upstream_from(&mut self, source: &Catalog, upstream_id: &str) {
+        for (name, route) in &source.tools {
+            if route.upstream_id == upstream_id {
+                self.tools.insert(name.clone(), route.clone());
+            }
+        }
+        for (name, route) in &source.prompts {
+            if route.upstream_id == upstream_id {
+                self.prompts.insert(name.clone(), route.clone());
+            }
+        }
+        for (name, route) in &source.resources {
+            if route.upstream_id == upstream_id {
+                self.resources.insert(name.clone(), route.clone());
+            }
+        }
+        for (name, route) in &source.resource_templates {
+            if route.upstream_id == upstream_id {
+                self.resource_templates.insert(name.clone(), route.clone());
+            }
+        }
+        if let Some(count) = source.upstream_tool_counts.get(upstream_id) {
+            self.upstream_tool_counts
+                .insert(upstream_id.to_string(), *count);
+        }
     }
 
     #[doc = "Insert a tool route, applying the configured collision policy."]

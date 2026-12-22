@@ -265,10 +265,11 @@ pub async fn reconnect(State(state): State<ApiState>, Path(id): Path<String>) ->
             *state.catalog_cache.write().await = Some(snapshot);
         }
     } else {
-        let probe = Session::with_auth(
+        let probe = Session::with_auth_and_catalog_fallback(
             state.config.clone(),
             tokio_util::sync::CancellationToken::new(),
             state.auth.clone(),
+            state.catalog_cache.clone(),
         );
         let result: Result<(), ProxyError> = async {
             let connection = probe.upstream(&id).await?;

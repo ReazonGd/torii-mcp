@@ -43,6 +43,7 @@ pub struct Hub {
     auth: AuthRegistry,
     jwt: Option<JwtValidator>,
     sessions: SessionRegistry,
+    catalog_cache: Arc<RwLock<Option<Arc<super::catalog::Catalog>>>>,
 }
 
 impl Hub {
@@ -60,6 +61,7 @@ impl Hub {
             auth,
             jwt,
             sessions: SessionRegistry::new(),
+            catalog_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -147,10 +149,11 @@ impl Hub {
     }
 
     fn make_handler(&self) -> (uuid::Uuid, ToriiHandler) {
-        let session = Session::with_auth(
+        let session = Session::with_auth_and_catalog_fallback(
             self.config.clone(),
             self.shutdown.child_token(),
             self.auth.clone(),
+            self.catalog_cache.clone(),
         );
         let id = self.sessions.register(session.clone());
         let handler = ToriiHandler::new(
@@ -168,7 +171,7 @@ impl Hub {
             jwt: self.jwt.clone(),
             auth: self.auth.clone(),
             sessions: self.sessions.clone(),
-            catalog_cache: Arc::new(RwLock::new(None)),
+            catalog_cache: self.catalog_cache.clone(),
         }
     }
 
@@ -187,8 +190,14 @@ impl Hub {
         let shutdown = self.shutdown.clone();
         let auth = self.auth.clone();
         let sessions = self.sessions.clone();
+        let catalog_cache = self.catalog_cache.clone();
         let factory = move || {
-            let session = Session::with_auth(config.clone(), shutdown.child_token(), auth.clone());
+            let session = Session::with_auth_and_catalog_fallback(
+                config.clone(),
+                shutdown.child_token(),
+                auth.clone(),
+                catalog_cache.clone(),
+            );
             let _ = sessions.register(session.clone());
             Ok(ToriiHandler::new(
                 session,
